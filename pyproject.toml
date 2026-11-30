@@ -1,0 +1,19 @@
+[project]
+name = "waterbid"
+version = "3.0.0"
+description = "Environmental procurement intelligence and compliance tools for water and environmental professionals."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+extend-exclude = ["_archive"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["UP017"]  # timezone.utc reads clearer than the datetime.UTC alias

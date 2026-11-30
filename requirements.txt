@@ -1,0 +1,4 @@
+streamlit>=1.50,<2
+requests>=2.31,<3
+reportlab>=4.0,<6
+winotify>=1.1; sys_platform == "win32"

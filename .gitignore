@@ -1,0 +1,28 @@
+# Secrets: never commit API keys
+.streamlit/secrets.toml
+.env
+
+# Local data (collected notices, watchlist, monitor lock)
+data/
+*.sqlite3
+*.sqlite3-journal
+*.log
+
+# Previous versions kept for reference
+_archive/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Editors and local tooling
+.vscode/
+.idea/
+.claude/
+.DS_Store
+Thumbs.db
