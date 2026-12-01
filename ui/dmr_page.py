@@ -6,7 +6,7 @@ from datetime import date, timedelta
 
 import streamlit as st
 
-from ui.common import PRELIMINARY, page_header, to_csv
+from ui.common import PRELIMINARY, md, page_header, table_key, to_csv
 from waterbid import dmr, reports
 
 ECHO_AVERAGE_STATISTICS = {"MO AVG", "30DA AVG", "AVERAGE", "MO AV MN", "WKLY AVG", "7 DA AVG"}
@@ -58,8 +58,8 @@ def render() -> None:
     c1, c2, c3 = st.columns(3)
     parameter = c1.text_input("Parameter", key="dmr_parameter", placeholder="BOD5, TSS, ammonia…", max_chars=80)
     unit = c2.selectbox("Result unit", dmr.CONCENTRATION_UNITS, key="dmr_unit")
-    last_month = date.today().replace(day=1) - timedelta(days=1)
-    month = c3.date_input("Reporting month", last_month, help="Pick any day in the month being reported.")
+    st.session_state.setdefault("dmr_month", date.today().replace(day=1) - timedelta(days=1))
+    month = c3.date_input("Reporting month", key="dmr_month", help="Pick any day in the month being reported.")
     period_start, period_end = dmr.month_bounds(month)
 
     c1, c2 = st.columns(2)
@@ -75,11 +75,16 @@ def render() -> None:
                                 disabled=not use_max)
 
     st.subheader("Monitoring results")
-    flow_unit = st.selectbox("Flow unit", dmr.FLOW_UNITS, help="Every flow value must use this unit.")
+    c1, c2 = st.columns([1, 2])
+    flow_unit = c1.selectbox("Flow unit", dmr.FLOW_UNITS, help="Every flow value must use this unit.")
+    with c2:
+        _upload_panel()
+    uploaded = st.session_state.get("dmr_uploaded")
     st.caption(f"Samples must fall between {period_start:%B %d} and {period_end:%B %d, %Y}. Flow and duration are "
-               "only needed for flow-weighted methods. Changing the month resets the table.")
+               "only needed for flow-weighted methods.")
     rows = st.data_editor(
-        _example_rows(period_start), num_rows="dynamic", key=f"dmr_samples_{period_start}",
+        uploaded or _example_rows(period_start), num_rows="dynamic",
+        key=table_key("dmr_samples", period_start, st.session_state.get("dmr_upload_id")),
         column_config={
             "Sample Date": st.column_config.DateColumn(required=True, format="YYYY-MM-DD",
                                                        min_value=period_start, max_value=period_end),
@@ -98,11 +103,43 @@ def render() -> None:
     except ValueError as error:
         st.error("Fix these entries before results can be calculated:")
         for line in str(error).splitlines():
-            st.markdown(f"- {line}")
+            st.markdown(f"- {md(line)}")
         return
 
     _results(samples, facility, permit, outfall, contact, parameter, unit, flow_unit, period_start, period_end,
              method, statistic, avg_limit if use_avg else None, max_limit if use_max else None)
+
+
+def _on_upload() -> None:
+    upload = st.session_state.get("dmr_file")
+    if upload is None:
+        st.session_state.pop("dmr_uploaded", None)
+        st.session_state.pop("dmr_upload_id", None)
+        return
+    try:
+        rows = dmr.samples_from_csv(upload.getvalue())
+    except ValueError as error:
+        st.session_state.dmr_upload_error = str(error)
+        st.session_state.pop("dmr_uploaded", None)
+        return
+    st.session_state.pop("dmr_upload_error", None)
+    st.session_state.dmr_uploaded = rows
+    st.session_state.dmr_upload_id = f"{upload.name}:{upload.size}"
+    dates = sorted(r["Sample Date"] for r in rows if r["Sample Date"])
+    if dates:
+        st.session_state.dmr_month = dates[0]
+
+
+def _upload_panel() -> None:
+    with st.popover("Import lab results (CSV)", icon=":material/upload_file:", width="stretch"):
+        st.file_uploader("Lab results CSV", type=["csv"], key="dmr_file", on_change=_on_upload,
+                         help="Columns: Sample Date and Result (required), plus Flow, Duration (hours), "
+                              "Qualifier, DL, RL. ND and <value results are flagged as nondetects.")
+        st.download_button("Download template", dmr.CSV_TEMPLATE, "waterbid_lab_results_template.csv", "text/csv")
+    if error := st.session_state.get("dmr_upload_error"):
+        st.error(f"Could not import the file: {error}")
+    elif rows := st.session_state.get("dmr_uploaded"):
+        st.caption(f"Imported {len(rows)} sample(s). The reporting month was set from the first sample date.")
 
 
 def _example_rows(start: date) -> list[dict]:

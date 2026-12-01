@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from waterbid.http import SourceError, post_json
 from waterbid.sources import GRANTS, Opportunity, ValidationReport, accept
-from waterbid.validation import clean_text, parse_date
+from waterbid.validation import as_dict, as_list, clean_text, parse_date
 
 SEARCH_URL = "https://api.grants.gov/v1/api/search2"
 DETAIL_URL = "https://www.grants.gov/search-results-detail/{id}"
@@ -33,8 +33,8 @@ def search(keyword: str = "", rows: int = 250, opportunity_number: str = "") -> 
         body["oppNum"] = opportunity_number.strip()
     payload = post_json(GRANTS, SEARCH_URL, body)
     if not isinstance(payload, dict) or payload.get("errorcode") not in (0, None):
-        raise SourceError(GRANTS, str((payload or {}).get("msg") or "the search failed."))
-    hits = (payload.get("data") or {}).get("oppHits")
+        raise SourceError(GRANTS, clean_text(as_dict(payload).get("msg")) or "the search failed.")
+    hits = as_dict(payload.get("data")).get("oppHits")
     if not isinstance(hits, list):
         raise SourceError(GRANTS, "unexpected response format.")
     return [hit for hit in hits if isinstance(hit, dict)]
@@ -78,9 +78,9 @@ def normalize(raw: dict, report: ValidationReport) -> Opportunity | None:
     due = parse_date(deadline)
     published = parse_date(raw.get("openDate"))
     number = clean_text(raw.get("number"))
-    assistance = ", ".join(str(code) for code in raw.get("cfdaList") or [] if code)
+    assistance = ", ".join(clean_text(code) for code in as_list(raw.get("cfdaList")) if code)
     status = clean_text(raw.get("oppStatus")).capitalize()
-    searches = ", ".join(str(term) for term in raw.get("matchedSearches") or [])
+    searches = ", ".join(clean_text(term) for term in as_list(raw.get("matchedSearches")) if term)
     summary = " · ".join(part for part in (
         f"Synopsis matches: {searches}" if searches else "",
         f"Opportunity number {number}" if number else "",

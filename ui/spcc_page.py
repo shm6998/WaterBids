@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from ui.common import PRELIMINARY, page_header
+from ui.common import PRELIMINARY, md, page_header
 from waterbid import reports, spcc
 from waterbid.validation import US_STATES
 
@@ -73,7 +73,7 @@ def render() -> None:
     finding = spcc.applicability(inventory, *answers.values())
     LEVEL_STYLE[finding.level](f"**{finding.headline}.** {finding.detail}")
     for flag in inventory.flags:
-        st.markdown(f"- {flag}")
+        st.markdown(f"- {md(flag)}")
 
     st.subheader("4. Qualified facility pathway")
     qualified = history = None

@@ -7,7 +7,7 @@ from datetime import date, timedelta
 import streamlit as st
 
 from ui import navigation
-from ui.common import page_header, selected_row, show_error, to_csv
+from ui.common import md, page_header, selected_row, show_error, table_key, to_csv
 from waterbid.http import SourceError
 from waterbid.sources import echo, sdwis
 from waterbid.validation import US_STATES
@@ -71,26 +71,28 @@ def _npdes() -> None:
         st.info("No NPDES facilities match this search.")
         return
 
-    st.caption(f"{len(facilities)} facilities. Compliance figures cover the last 3 to 5 years as reported by ECHO.")
+    noun = "facility" if len(facilities) == 1 else "facilities"
+    st.caption(f"{len(facilities)} {noun}. Compliance figures cover the last 3 to 5 years as reported by ECHO.")
     event = st.dataframe(
-        facilities, hide_index=True, on_select="rerun", selection_mode="single-row", key="npdes_table",
+        facilities, hide_index=True, on_select="rerun", selection_mode="single-row",
+        key=table_key("npdes", st.session_state.npdes_query),
         column_order=["Permit ID", "Facility", "City", "Type", "Major", "Permit status", "Permit expires",
                       "In violation", "Quarters in noncompliance (of 12)", "Formal actions (5 yr)",
                       "Penalties (5 yr)", "ECHO report"],
         column_config={"ECHO report": st.column_config.LinkColumn(display_text="Open")},
     )
-    index = selected_row(event)
-    if index is None:
+    facility = selected_row(event, facilities)
+    if facility is None:
         st.caption("Select a facility to see its permit limits and reported discharge values.")
         return
-    _npdes_detail(facilities[index])
+    _npdes_detail(facility)
 
 
 def _npdes_detail(facility: dict) -> None:
     with st.container(border=True):
-        st.subheader(facility["Facility"])
-        st.caption(f"Permit {facility['Permit ID']} · {facility['City']}, {facility['State']} · "
-                   f"{'Major' if facility['Major'] else 'Minor'} discharger")
+        st.subheader(md(facility["Facility"]))
+        st.caption(md(f"Permit {facility['Permit ID']} · {facility['City']}, {facility['State']} · "
+                   f"{'Major' if facility['Major'] else 'Minor'} discharger"))
         if facility["Latitude"] is not None and facility["Longitude"] is not None:
             st.map([{"lat": facility["Latitude"], "lon": facility["Longitude"]}], zoom=11, height=220)
 
@@ -117,11 +119,10 @@ def _npdes_detail(facility: dict) -> None:
 
         st.markdown("**Current permit limits**")
         event = st.dataframe(limits, hide_index=True, on_select="rerun", selection_mode="single-row",
-                             key="limits_table")
-        chosen = selected_row(event)
-        if chosen is not None:
-            limit = limits[chosen]
-            if st.button(f"Use {limit['Parameter']} ({limit['Statistic']}) in the DMR Assistant",
+                             key=table_key("limits", facility["Permit ID"], start, end))
+        limit = selected_row(event, limits)
+        if limit is not None:
+            if st.button(md(f"Use {limit['Parameter']} ({limit['Statistic']}) in the DMR assistant"),
                          icon=":material/calculate:"):
                 st.session_state.dmr_prefill = {
                     "facility": facility["Facility"], "permit": facility["Permit ID"],
@@ -171,19 +172,19 @@ def _water_systems() -> None:
         st.info("No active water systems match this search.")
         return
 
-    st.caption(f"{len(systems)} systems (up to 100 shown).")
+    st.caption(f"{len(systems)} {'system' if len(systems) == 1 else 'systems'} (up to 100 shown).")
     event = st.dataframe(systems, hide_index=True, on_select="rerun", selection_mode="single-row",
-                         key="sdwis_table",
+                         key=table_key("sdwis", st.session_state.sdwis_query),
                          column_config={"Population served": st.column_config.NumberColumn(format="localized")})
-    index = selected_row(event)
-    if index is None:
+    system = selected_row(event, systems)
+    if system is None:
+        st.caption("Select a water system to see its violation history.")
         return
 
-    system = systems[index]
     with st.container(border=True):
-        st.subheader(system["Name"])
-        st.caption(f"{system['PWSID']} · {system['Type']} · {system['Water source']} · "
-                   f"serves {system['Population served'] or 0:,} people")
+        st.subheader(md(system["Name"]))
+        st.caption(md(f"{system['PWSID']} · {system['Type']} · {system['Water source']} · "
+                   f"serves {system['Population served'] or 0:,} people"))
         try:
             with st.spinner("Loading violations…"):
                 records = _violations(system["PWSID"])

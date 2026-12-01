@@ -86,27 +86,61 @@ def topic_naics(topic: str) -> frozenset[str]:
     return NAICS_BY_TOPIC[topic]
 
 
+ALL_TERMS = topic_terms(ALL_TOPICS)
+TOPIC_TERM_SETS = {topic: frozenset(terms) for topic, terms in TOPICS.items()}
+
+
+@dataclass(frozen=True)
+class Analysis:
+    """Every phrase found in one opportunity. Independent of the user's filters,
+    so it can be computed once per notice and reused for every search."""
+
+    text: str                       # casefolded title + description, for keyword filtering
+    title_terms: frozenset[str]
+    description_terms: frozenset[str]
+    title_context: tuple[str, ...]
+    description_context: tuple[str, ...]
+    negatives: tuple[str, ...]
+
+
+def analyze(title: str, description: str) -> Analysis:
+    title, description = str(title or ""), str(description or "")
+    return Analysis(
+        text=f"{title} {description}".casefold(),
+        title_terms=frozenset(_find(title, ALL_TERMS)),
+        description_terms=frozenset(_find(description, ALL_TERMS)),
+        title_context=tuple(_find(title, CONTEXT_PHRASES)),
+        description_context=tuple(_find(description, CONTEXT_PHRASES)),
+        negatives=tuple(_find(f"{title} {description}", NEGATIVE_PHRASES)),
+    )
+
+
 def score_opportunity(title: str, description: str, naics: str = "", *,
                       topic: str = ALL_TOPICS, keyword: str = "") -> Match | None:
     """Score one opportunity, or return None if it is not a plausible match."""
-    title, description = str(title or ""), str(description or "")
-    combined = f"{title} {description}"
+    return score_analysis(analyze(title, description), naics, topic=topic, keyword=keyword)
 
+
+def score_analysis(analysis: Analysis, naics: str = "", *, topic: str = ALL_TOPICS,
+                   keyword: str = "") -> Match | None:
     extra = keyword.strip().casefold()
-    if extra and extra not in combined.casefold():
+    if extra and extra not in analysis.text:
         return None
 
-    terms = topic_terms(topic)
-    title_hits = _find(title, terms)
-    description_hits = _find(description, terms)
+    if topic == ALL_TOPICS:
+        title_hits, description_hits = analysis.title_terms, analysis.description_terms
+    elif topic in TOPIC_TERM_SETS:
+        terms = TOPIC_TERM_SETS[topic]
+        title_hits, description_hits = analysis.title_terms & terms, analysis.description_terms & terms
+    else:
+        raise ValueError(f"Unknown category: {topic}")
     naics_code = str(naics or "").strip()
     naics_hit = naics_code in topic_naics(topic)
     if not (title_hits or description_hits or naics_hit):
         return None
 
-    title_context = _find(title, CONTEXT_PHRASES)
-    description_context = _find(description, CONTEXT_PHRASES)
-    negatives = _find(combined, NEGATIVE_PHRASES)
+    title_context, description_context = analysis.title_context, analysis.description_context
+    negatives = analysis.negatives
 
     score = min(len(title_context), 3) * 6 + min(len(description_context), 3) * 3
     if naics_hit:
@@ -139,7 +173,8 @@ def meets_minimum(match: Match, minimum: str) -> bool:
 
 def _find(text: str, phrases: tuple[str, ...]) -> list[str]:
     value = text.casefold()
-    return [phrase for phrase in phrases if _pattern(phrase).search(value)]
+    # The substring test is a fast pre-filter; the regex then enforces whole words.
+    return [phrase for phrase in phrases if phrase in value and _pattern(phrase).search(value)]
 
 
 @lru_cache(maxsize=512)

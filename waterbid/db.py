@@ -84,6 +84,8 @@ def connect(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
     try:
         con.execute("PRAGMA busy_timeout = 10000")
         if path not in _initialized:
+            # WAL lets the web app read while the scheduled monitor is writing.
+            con.execute("PRAGMA journal_mode = WAL")
             con.executescript(SCHEMA)
             _initialized.add(path)
         with con:
@@ -154,6 +156,15 @@ def load_notice_rows(source: str) -> list[tuple[str, dict, str]]:
     return [(notice_id, json.loads(payload), fetched_at) for notice_id, payload, fetched_at in rows]
 
 
+def data_version(source: str) -> tuple[int, str | None]:
+    """Changes whenever a source's stored notices change; used as a cache key."""
+    with connect() as con:
+        count, newest = con.execute(
+            "SELECT COUNT(*), MAX(fetched_at) FROM notices WHERE source = ?", (source,)
+        ).fetchone()
+    return count, newest
+
+
 def source_stats() -> dict[str, dict]:
     """Stored record count and last successful refresh for each source."""
     with connect() as con:
@@ -207,6 +218,32 @@ def update_watchlist_metadata(source: str, notice_id: str, updates: dict) -> boo
             return False
         record = json.loads(row[0])
         record.update(updates)
+        con.execute(
+            "UPDATE watchlist SET payload = ? WHERE source = ? AND notice_id = ?",
+            (json.dumps(record, ensure_ascii=False), source, notice_id),
+        )
+    return True
+
+
+PIPELINE_STATUSES = ("Reviewing", "Preparing bid", "Submitted", "Won", "Lost", "Not pursuing")
+MAX_NOTES_LENGTH = 2000
+
+
+def update_watchlist_tracking(source: str, notice_id: str, status: str, notes: str) -> bool:
+    """Save the user's bid status and notes for a tracked opportunity."""
+    if status not in PIPELINE_STATUSES:
+        raise ValueError(f"Choose a valid status ({', '.join(PIPELINE_STATUSES)}).")
+    notes = str(notes or "").strip()
+    if len(notes) > MAX_NOTES_LENGTH:
+        raise ValueError(f"Notes are limited to {MAX_NOTES_LENGTH:,} characters.")
+    with connect() as con:
+        row = con.execute(
+            "SELECT payload FROM watchlist WHERE source = ? AND notice_id = ?", (source, notice_id)
+        ).fetchone()
+        if row is None:
+            return False
+        record = json.loads(row[0])
+        record.update({"Pipeline status": status, "Notes": notes, "Tracking updated": utc_now()})
         con.execute(
             "UPDATE watchlist SET payload = ? WHERE source = ? AND notice_id = ?",
             (json.dumps(record, ensure_ascii=False), source, notice_id),

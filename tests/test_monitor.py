@@ -69,10 +69,14 @@ def test_change_creates_event_and_advances_baseline_once(temp_db):
     assert saved["Due date"] == "2026-11-25"
     assert db.event_counts() == {"total": 1, "pending": 1}
 
-    # A second run sees the same deadline: no duplicate event.
+    # A second run sees the same deadline: no duplicate event, but the check time advances.
+    before = db.load_watchlist()[0]["Source deadline checked"]
+    with sqlite3.connect(db.config.DB_PATH) as con:
+        con.execute("UPDATE watchlist SET payload = json_set(payload, '$.\"Source deadline checked\"', '2000-01-01')")
     stage = monitor.check_deadlines(NOW)
     assert "1 unchanged" in stage.summary
     assert db.event_counts()["total"] == 1
+    assert db.load_watchlist()[0]["Source deadline checked"] >= before
 
     # A later verified change produces a second event.
     store_nyc("2026-12-02T16:00:00.000", iso(1))

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from waterbid import matching
-from waterbid.sources import GRANTS, NYC, SAM, ValidationReport, grants, nyc, sam
+from waterbid.sources import GRANTS, NYC, SAM, Opportunity, ValidationReport, grants, nyc, sam
 from waterbid.validation import parse_date
 
 SOURCE_MODULES = {NYC: nyc, SAM: sam, GRANTS: grants}
@@ -74,27 +74,56 @@ def _passes_deadline_filter(status: str, choice: str) -> bool:
     return True
 
 
+@dataclass
+class PreparedSource:
+    """Normalized, validated, and analyzed notices for one source.
+
+    Preparing is the expensive step (text cleanup and phrase matching), and it
+    does not depend on the search filters, so callers cache it per data version.
+    """
+
+    source: str
+    scanned: int
+    report: ValidationReport
+    items: list[tuple[Opportunity, matching.Analysis]]
+
+
+def prepare(source: str, raws: list[dict]) -> PreparedSource:
+    if source not in SOURCE_MODULES:
+        raise ValueError(f"Unsupported source: {source}")
+    module = SOURCE_MODULES[source]
+    report = ValidationReport(source)
+    items = []
+    for raw in raws:
+        opportunity = module.normalize(raw, report)
+        if opportunity is not None:
+            items.append((opportunity, matching.analyze(opportunity.title, opportunity.description)))
+    return PreparedSource(source, len(raws), report, items)
+
+
 def run_search(raw_by_source: dict[str, list[dict]], criteria: SearchCriteria,
                today: date | None = None) -> SearchResult:
+    criteria = criteria.validated()
+    prepared = [prepare(source, raw_by_source.get(source, [])) for source in criteria.sources]
+    return filter_prepared(prepared, criteria, today)
+
+
+def filter_prepared(prepared: list[PreparedSource], criteria: SearchCriteria,
+                    today: date | None = None) -> SearchResult:
     criteria = criteria.validated()
     result = SearchResult()
     best: dict[tuple[str, str], dict] = {}
 
-    for source in criteria.sources:
-        raws = raw_by_source.get(source, [])
-        result.scanned[source] = len(raws)
-        report = ValidationReport(source)
-        result.reports.append(report)
-        module = SOURCE_MODULES[source]
+    for batch in prepared:
+        if batch.source not in criteria.sources:
+            continue
+        source = batch.source
+        result.scanned[source] = batch.scanned
+        result.reports.append(batch.report)
 
-        for raw in raws:
-            opportunity = module.normalize(raw, report)
-            if opportunity is None:
-                continue
-            match = matching.score_opportunity(
-                opportunity.title, opportunity.description, opportunity.naics,
-                topic=criteria.topic, keyword=criteria.keyword,
-            )
+        for opportunity, analysis in batch.items:
+            match = matching.score_analysis(analysis, opportunity.naics,
+                                            topic=criteria.topic, keyword=criteria.keyword)
             if match is None or not matching.meets_minimum(match, criteria.minimum_relevance):
                 continue
             status, days = deadline_status(opportunity.due_date, today)

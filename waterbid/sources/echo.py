@@ -5,7 +5,15 @@ from __future__ import annotations
 from datetime import date
 
 from waterbid.http import SourceError, get_json
-from waterbid.validation import clean_text, normalize_npdes_id, normalize_state, parse_date, parse_number
+from waterbid.validation import (
+    as_dict,
+    as_list,
+    clean_text,
+    normalize_npdes_id,
+    normalize_state,
+    parse_date,
+    parse_number,
+)
 
 SOURCE = "EPA ECHO"
 FACILITIES_URL = "https://echodata.epa.gov/echo/cwa_rest_services.get_facilities"
@@ -42,17 +50,17 @@ def search_facilities(state: str = "", name: str = "", city: str = "", permit_id
         if city.strip():
             params["p_ct"] = clean_text(city)
 
-    summary = (get_json(SOURCE, FACILITIES_URL, params, timeout=90) or {}).get("Results") or {}
+    summary = as_dict(as_dict(get_json(SOURCE, FACILITIES_URL, params, timeout=90)).get("Results"))
     if summary.get("Error"):
-        raise SourceError(SOURCE, clean_text((summary["Error"] or {}).get("ErrorMessage")) or "the search failed.")
+        raise SourceError(SOURCE, _error_message(summary["Error"]) or "the search failed.")
     if str(summary.get("QueryRows") or "0") == "0":
         return []
     query_id = summary.get("QueryID")
     if not query_id:
         raise SourceError(SOURCE, "unexpected response format.")
 
-    page = (get_json(SOURCE, QID_URL, {"output": "JSON", "qid": query_id, "qcolumns": COLUMNS},
-                     timeout=90) or {}).get("Results") or {}
+    page = as_dict(as_dict(get_json(SOURCE, QID_URL, {"output": "JSON", "qid": query_id, "qcolumns": COLUMNS},
+                                    timeout=90)).get("Results"))
     facilities = page.get("Facilities")
     if not isinstance(facilities, list):
         raise SourceError(SOURCE, "unexpected response format.")
@@ -69,12 +77,12 @@ def effluent_history(permit_id: str, start: date, end: date) -> list[dict]:
     if (end - start).days > MAX_EFFLUENT_DAYS:
         raise ValueError("Request at most three years of DMR history at a time.")
 
-    results = (get_json(SOURCE, EFFLUENT_URL, {
+    results = as_dict(as_dict(get_json(SOURCE, EFFLUENT_URL, {
         "output": "JSON", "p_id": npdes,
         "start_date": start.strftime("%m/%d/%Y"), "end_date": end.strftime("%m/%d/%Y"),
-    }, timeout=120) or {}).get("Results") or {}
+    }, timeout=120)).get("Results"))
     if results.get("Error"):
-        raise SourceError(SOURCE, clean_text((results["Error"] or {}).get("ErrorMessage")) or "the request failed.")
+        raise SourceError(SOURCE, _error_message(results["Error"]) or "the request failed.")
     features = results.get("PermFeatures")
     if features is None:
         return []
@@ -82,10 +90,10 @@ def effluent_history(permit_id: str, start: date, end: date) -> list[dict]:
         raise SourceError(SOURCE, "unexpected response format.")
 
     rows = []
-    for feature in features:
+    for feature in filter(None, map(as_dict, features)):
         outfall = str(feature.get("PermFeatureNmbr") or "")
-        for parameter in feature.get("Parameters") or []:
-            for report in parameter.get("DischargeMonitoringReports") or []:
+        for parameter in filter(None, map(as_dict, as_list(feature.get("Parameters")))):
+            for report in filter(None, map(as_dict, as_list(parameter.get("DischargeMonitoringReports")))):
                 rows.append(_dmr_row(outfall, parameter, report))
     rows.sort(key=lambda row: (row["Outfall"], row["Parameter"], row["Period end"]))
     return rows
@@ -133,7 +141,7 @@ def _facility_row(raw: dict) -> dict:
 
 
 def _dmr_row(outfall: str, parameter: dict, report: dict) -> dict:
-    violations = [str(v.get("ViolationCode") or v.get("ViolationDesc") or "") for v in report.get("NPDESViolations") or []
+    violations = [str(v.get("ViolationCode") or v.get("ViolationDesc") or "") for v in as_list(report.get("NPDESViolations"))
                   if isinstance(v, dict)]
     return {
         "Outfall": outfall,
@@ -150,6 +158,10 @@ def _dmr_row(outfall: str, parameter: dict, report: dict) -> dict:
         "Exceedance %": _float(report.get("ExceedencePct")),
         "Violations": ", ".join(v for v in violations if v),
     }
+
+
+def _error_message(error: object) -> str:
+    return clean_text(as_dict(error).get("ErrorMessage") if isinstance(error, dict) else error)
 
 
 def _iso(value: object) -> str:

@@ -7,11 +7,11 @@ Business development and compliance tools for water and environmental profession
 WaterBid helps small environmental consulting, engineering, and contracting firms:
 
 - **Find work.** Search contract and grant notices from NYC City Record, SAM.gov, and Grants.gov, scored for environmental relevance.
-- **Track deadlines.** Save notices to a watchlist. A scheduled monitor rechecks each deadline at the source and alerts you when an agency changes it.
+- **Track bids.** Save notices to a watchlist with a bid status and notes, export deadlines to your calendar, and let a scheduled monitor alert you when an agency changes a deadline.
 - **Size the market.** See who has won similar federal contracts and for how much (USAspending.gov).
 - **Research facilities.** Look up a discharger's permit limits, reported DMR values, and violations (EPA ECHO), or a drinking water system's violation history (EPA SDWIS).
 - **Screen SPCC applicability.** Total countable oil storage, apply exclusions, and check the federal thresholds and qualified-facility tiers (40 CFR Part 112).
-- **Prepare DMR calculations.** Monthly averages (arithmetic, daily, flow-weighted, and duration-weighted), limit comparisons, and mass loading, with PDF and CSV export.
+- **Prepare DMR calculations.** Import lab results from CSV, then get monthly averages (arithmetic, daily, flow-weighted, and duration-weighted), limit comparisons, and mass loading, with PDF and CSV export.
 
 > WaterBid provides preliminary decision support. It does not make regulatory determinations. The official notice, permit, or regulation always governs.
 
@@ -97,6 +97,7 @@ waterbid/
   notifications.py      Alert delivery
   spcc.py, dmr.py       Regulatory screening and calculations
   reports.py            PDF reports
+  ics.py                Calendar export of watchlist deadlines
 scripts/                Command-line collector and monitor
 tests/                  pytest suite
 ```

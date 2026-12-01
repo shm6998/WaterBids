@@ -6,7 +6,14 @@ from dataclasses import dataclass
 from datetime import date
 
 from waterbid.http import SourceError, post_json
-from waterbid.validation import clean_text, normalize_naics, normalize_state, parse_date, parse_number
+from waterbid.validation import (
+    as_dict,
+    clean_text,
+    normalize_naics,
+    normalize_state,
+    parse_date,
+    parse_number,
+)
 
 SOURCE = "USAspending.gov"
 AWARDS_URL = "https://api.usaspending.gov/api/v2/search/spending_by_award/"
@@ -76,7 +83,7 @@ def search_awards(query: AwardQuery, limit: int = 50, page: int = 1) -> tuple[li
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list):
         raise SourceError(SOURCE, "unexpected response format.")
-    has_more = bool((payload.get("page_metadata") or {}).get("hasNext"))
+    has_more = bool(as_dict(payload.get("page_metadata")).get("hasNext"))
     return [row for row in (_award_row(r) for r in results) if row], has_more
 
 
@@ -90,7 +97,7 @@ def top_recipients(query: AwardQuery, limit: int = 10) -> list[dict]:
     if not isinstance(results, list):
         raise SourceError(SOURCE, "unexpected response format.")
     rows = []
-    for item in results:
+    for item in filter(None, map(as_dict, results)):
         try:
             amount = parse_number(item.get("amount"), field="amount")
         except ValueError:

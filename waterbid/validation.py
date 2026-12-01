@@ -146,6 +146,16 @@ def is_sam_notice_id(value: object) -> bool:
     return bool(_SAM_NOTICE_ID.match(str(value or "").strip()))
 
 
+def as_dict(value: object) -> dict:
+    """The value if it is a dict, otherwise an empty dict (for untrusted API payloads)."""
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value: object) -> list:
+    """The value if it is a list, otherwise an empty list (for untrusted API payloads)."""
+    return value if isinstance(value, list) else []
+
+
 def safe_url(value: object) -> str | None:
     """Only pass through http(s) links so a bad feed cannot inject scripts."""
     text = str(value or "").strip()

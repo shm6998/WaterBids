@@ -9,3 +9,9 @@ headless = true
 
 [browser]
 gatherUsageStats = false
+
+[client]
+# Hide Streamlit's developer menu and Deploy button from visitors.
+toolbarMode = "viewer"
+# Show a plain error message instead of a stack trace if something unexpected fails.
+showErrorDetails = "none"

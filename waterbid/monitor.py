@@ -85,6 +85,14 @@ def refresh_age_label(last_success: object, now: datetime | None = None) -> str:
 
 # ----------------------------------------------------------- refreshing
 
+CLOSED_OUT = {"Won", "Lost", "Not pursuing"}
+
+
+def is_active(item: dict) -> bool:
+    """Closed-out bids are not refreshed, which saves API requests."""
+    return item.get("Pipeline status") not in CLOSED_OUT
+
+
 def _items_for(watchlist: list[dict], source: str) -> list[dict]:
     return [item for item in watchlist if source_for_label(item.get("Source")) == source]
 
@@ -192,7 +200,7 @@ def _find_source_record(item: dict, source: str, by_key: dict, by_notice: dict) 
 
 def check_deadlines(now: datetime | None = None) -> StageResult:
     stage = StageResult("Check deadlines")
-    watchlist = db.load_watchlist()
+    watchlist = [item for item in db.load_watchlist() if is_active(item)]
     indexes = {}
     counts = {"changed": 0, "unchanged": 0, "baselined": 0, "skipped": 0}
 
@@ -241,6 +249,7 @@ def check_deadlines(now: datetime | None = None) -> StageResult:
             counts["skipped"] += 1
             continue
         if baseline_dt == current_dt:
+            db.update_watchlist_metadata(source_label, notice_id, {"Source deadline checked": db.utc_now()})
             counts["unchanged"] += 1
             continue
 
@@ -280,7 +289,7 @@ def run(notifier: Notifier | None = None, now: datetime | None = None, deliver: 
     monitor to deliver, which is what the web interface uses.
     """
     run_id = uuid.uuid4().hex
-    watchlist = db.load_watchlist()
+    watchlist = [item for item in db.load_watchlist() if is_active(item)]
     stages = [
         lambda: refresh_nyc(watchlist),
         lambda: refresh_sam(watchlist, config.get_secret("SAM_API_KEY")),

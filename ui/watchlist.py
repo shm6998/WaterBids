@@ -1,31 +1,48 @@
-"""Tracked opportunities, deadline changes, and monitoring health."""
+"""Tracked opportunities, bid status, deadline changes, and monitoring health."""
 
 from __future__ import annotations
 
 import streamlit as st
 
-from ui.common import format_timestamp, page_header, selected_row, to_csv
-from waterbid import config, db, monitor
+from ui.common import flash, format_timestamp, md, page_header, selected_row, show_flashes, table_key, to_csv
+from waterbid import config, db, ics, monitor
 from waterbid.search import deadline_status
 from waterbid.sources import LABELS
 
 STATUS_ORDER = {"Due today": 0, "Due within 7 days": 1, "Open": 2, "Not listed": 3, "Closed": 4}
+ACTIVE_STATUSES = ("Reviewing", "Preparing bid", "Submitted")
+COLUMNS = ["Deadline status", "Days left", "Pipeline status", "Title", "Agency", "Due date", "Verified deadline",
+           "Source"]
+
+
+def _load_items() -> list[dict]:
+    items = []
+    for item in db.load_watchlist():
+        status, days = deadline_status(item.get("Due date", ""))
+        items.append({
+            **item,
+            "Title": item.get("Title") or "Untitled opportunity",
+            "Source": item.get("Source") or "Unknown source",
+            "Notice ID": item.get("Notice ID") or "",
+            "Pipeline status": item.get("Pipeline status") or db.PIPELINE_STATUSES[0],
+            "Deadline status": status,
+            "Days left": days,
+            "Verified deadline": item.get("Source deadline") or "Not yet verified",
+        })
+    items.sort(key=lambda i: (STATUS_ORDER[i["Deadline status"]], i["Days left"] or 0))
+    return items
 
 
 def render() -> None:
     page_header("Watchlist", "Opportunities you are tracking. The monitor rechecks each deadline at the source.")
+    show_flashes()
 
-    items = []
-    for item in db.load_watchlist():
-        status, days = deadline_status(item.get("Due date", ""))
-        items.append({**item, "Deadline status": status, "Days left": days,
-                      "Verified deadline": item.get("Source deadline") or "Not yet verified"})
-    items.sort(key=lambda i: (STATUS_ORDER[i["Deadline status"]], i["Days left"] or 0))
-
+    items = _load_items()
     counts = db.event_counts()
+    active = [i for i in items if i["Pipeline status"] in ACTIVE_STATUSES]
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Tracked", len(items))
-    c2.metric("Due within 7 days", sum(i["Deadline status"] in ("Due today", "Due within 7 days") for i in items))
+    c1.metric("Active bids", len(active), help=f"Tracked items marked {', '.join(ACTIVE_STATUSES).lower()}.")
+    c2.metric("Due within 7 days", sum(i["Deadline status"] in ("Due today", "Due within 7 days") for i in active))
     c3.metric("Deadline changes", counts["total"])
     c4.metric("Alerts pending", counts["pending"])
 
@@ -39,22 +56,43 @@ def render() -> None:
 
 
 def _table(items: list[dict]) -> None:
+    view = st.segmented_control("Show", ["Active", "All", "Closed out"], default="Active", key="watch_view") or "Active"
+    if view == "Active":
+        shown = [i for i in items if i["Pipeline status"] in ACTIVE_STATUSES]
+    elif view == "Closed out":
+        shown = [i for i in items if i["Pipeline status"] not in ACTIVE_STATUSES]
+    else:
+        shown = items
+    if not shown:
+        st.caption("No tracked opportunities in this view.")
+        return
+
     event = st.dataframe(
-        items, hide_index=True, on_select="rerun", selection_mode="single-row", key="watchlist_table",
-        column_order=["Deadline status", "Days left", "Title", "Agency", "Due date", "Verified deadline", "Source"],
+        shown, hide_index=True, on_select="rerun", selection_mode="single-row",
+        key=table_key("watchlist", view, [(i["Source"], i["Notice ID"], i["Pipeline status"]) for i in shown]),
+        column_order=COLUMNS,
         column_config={"Title": st.column_config.TextColumn(width="large"),
                        "Days left": st.column_config.NumberColumn(format="%d")},
     )
-    st.download_button("Download watchlist (CSV)", to_csv(items), "waterbid_watchlist.csv", "text/csv")
+    left, right = st.columns(2)
+    left.download_button("Download watchlist (CSV)", to_csv(shown), "waterbid_watchlist.csv", "text/csv")
+    right.download_button("Add deadlines to calendar (.ics)", ics.watchlist_calendar(shown).encode("utf-8"),
+                          "waterbid_deadlines.ics", "text/calendar", icon=":material/event:",
+                          help="Opens in Outlook, Google Calendar, or Apple Calendar, with a reminder "
+                               "three days before each deadline.")
 
-    index = selected_row(event)
-    if index is None:
+    item = selected_row(event, shown)
+    if item is None:
+        st.caption("Select a row to update its bid status, add notes, or remove it.")
         return
-    item = items[index]
+    _details(item)
+
+
+def _details(item: dict) -> None:
     with st.container(border=True):
-        st.subheader(item["Title"])
-        st.caption(f"{item['Source']} · Notice {item['Notice ID']} · "
-                   f"last verified {format_timestamp(item.get('Source deadline checked'), 'never')}")
+        st.subheader(md(item["Title"]))
+        st.caption(md(f"{item['Source']} · Notice {item['Notice ID']} · last verified "
+                      f"{format_timestamp(item.get('Source deadline checked'), 'never')}"))
         days, status = item["Days left"], item["Deadline status"]
         if status == "Closed":
             st.error(f"Deadline passed {abs(days)} day(s) ago.")
@@ -64,12 +102,30 @@ def _table(items: list[dict]) -> None:
             st.success(f"{days} day(s) remaining.")
         else:
             st.info("The source does not list a deadline.")
-        st.write(item.get("Description") or "")
+
+        key = table_key("track", item["Source"], item["Notice ID"])
+        with st.form(key):
+            pipeline = st.selectbox("Bid status", db.PIPELINE_STATUSES,
+                                    index=db.PIPELINE_STATUSES.index(item["Pipeline status"]))
+            notes = st.text_area("Notes", item.get("Notes") or "", max_chars=db.MAX_NOTES_LENGTH,
+                                 placeholder="Team assignments, pre-bid meeting, questions for the agency…")
+            if st.form_submit_button("Save", type="primary"):
+                try:
+                    db.update_watchlist_tracking(item["Source"], item["Notice ID"], pipeline, notes)
+                except ValueError as error:
+                    st.error(str(error))
+                else:
+                    flash("success", "Saved.")
+                    st.rerun()
+
+        with st.expander("Description"):
+            st.markdown(md(item.get("Description") or "No description saved."))
         left, right = st.columns(2)
         if item.get("Official link"):
             left.link_button("Open official notice", item["Official link"], icon=":material/open_in_new:")
-        if right.button("Remove from watchlist", icon=":material/delete:"):
+        if right.button("Remove from watchlist", icon=":material/delete:", key=f"remove_{key}"):
             db.remove_from_watchlist(item["Source"], item["Notice ID"])
+            flash("info", f"Removed: {md(item['Title'])}")
             st.rerun()
 
 
@@ -113,4 +169,5 @@ def _health() -> None:
         with st.spinner("Refreshing tracked notices…"):
             results = monitor.run(deliver=False)
         for result in results:
-            (st.success if result.succeeded else st.warning)(f"{result.stage}: {result.summary}")
+            flash("success" if result.succeeded else "warning", f"{result.stage}: {result.summary}")
+        st.rerun()

@@ -4,19 +4,45 @@ from __future__ import annotations
 
 import streamlit as st
 
-from ui.common import format_timestamp, page_header, sam_api_key, selected_row, show_error, to_csv
+from ui.common import (
+    flash,
+    format_timestamp,
+    md,
+    page_header,
+    remember,
+    sam_api_key,
+    selected_row,
+    show_flashes,
+    store,
+    table_key,
+    to_csv,
+)
 from waterbid import collect, db, matching
 from waterbid.http import SourceError
 from waterbid.monitor import refresh_age_label
-from waterbid.search import DEADLINE_FILTERS, SearchCriteria, run_search
+from waterbid.search import DEADLINE_FILTERS, PreparedSource, SearchCriteria, filter_prepared, prepare
 from waterbid.sources import GRANTS, LABELS, NYC, SAM
 
 SOURCES = (NYC, SAM, GRANTS)
 TABLE_COLUMNS = ["Relevance", "Type", "Title", "Agency", "Due date", "Deadline status", "Days left", "Source"]
+SORTS = ("Relevance", "Deadline", "Newest")
+WATCH_FIELDS = ("Source", "Type", "Title", "Agency", "Published", "Due date", "Description",
+                "Notice ID", "Official link", "NAICS", "Relevance", "Score", "Match reasons")
+
+
+@st.cache_resource(max_entries=6, show_spinner="Preparing notices…")
+def _prepared(source: str, version: tuple) -> PreparedSource:
+    """Normalize and analyze a source once per data version (see db.data_version)."""
+    return prepare(source, db.load_notices(source))
+
+
+def prepared_sources(sources) -> list[PreparedSource]:
+    return [_prepared(source, db.data_version(source)) for source in sources]
 
 
 def render() -> None:
     page_header("Opportunities", "Environmental contracts and grants from NYC City Record, SAM.gov, and Grants.gov.")
+    show_flashes()
 
     stats = db.source_stats()
     _source_status(stats)
@@ -26,10 +52,9 @@ def render() -> None:
         st.info("No notices have been collected yet. Open **Collect latest notices** above to load data.")
         return
 
-    criteria = _filters()
+    criteria, sort = _filters()
     try:
-        raw = {source: db.load_notices(source) for source in criteria.sources}
-        result = run_search(raw, criteria)
+        result = filter_prepared(prepared_sources(criteria.sources), criteria)
     except ValueError as error:
         st.warning(str(error))
         return
@@ -41,7 +66,7 @@ def render() -> None:
     c2.metric("Valid notices", f"{accepted:,}", help="Notices that passed validation (see Data quality below).")
     c3.metric("Matches", f"{len(result.records):,}")
 
-    _results(result.records)
+    _results(result.records, criteria, sort)
     _quality(result.reports)
 
 
@@ -59,15 +84,16 @@ def _source_status(stats: dict) -> None:
 
 def _collect_panel() -> None:
     with st.expander("Collect latest notices"):
-        st.caption("Fetches recent notices from the public APIs and adds them to the local database. "
+        st.caption("Fetches recent notices from the public APIs and adds them to the database. "
                    "Existing records are updated, never deleted.")
-        chosen = st.multiselect("Sources", SOURCES, default=[NYC, GRANTS], format_func=LABELS.get)
+        chosen = st.multiselect("Sources", SOURCES, default=[NYC, GRANTS], format_func=LABELS.get,
+                                key="collect_sources")
         left, right = st.columns(2)
         nyc_limit = left.slider("NYC notices", 100, 2000, 1000, step=100)
-        sam_count = right.slider("SAM.gov notices", 100, 2000, 500, step=100)
+        sam_count = right.slider("SAM.gov notices", 100, 2000, 500, step=100,
+                                 help="Each 100 notices uses one of your SAM.gov key's daily requests.")
         sam_days = left.slider("SAM.gov posting window (days)", 1, 365, 30)
-        has_key = bool(sam_api_key())
-        if SAM in chosen and not has_key:
+        if SAM in chosen and not sam_api_key():
             st.warning("SAM.gov needs an API key. Add `SAM_API_KEY` to `.streamlit/secrets.toml` "
                        "or the app's secrets settings.")
         if st.button("Collect now", type="primary", disabled=not chosen):
@@ -85,35 +111,43 @@ def _run_collection(sources: list[str], nyc_limit: int, sam_count: int, sam_days
             try:
                 outcome = jobs[source]()
             except (SourceError, ValueError) as error:
-                show_error(error)
+                flash("warning", f"{LABELS[source]}: {error}")
                 continue
-        (st.warning if outcome.warning else st.success)(outcome.describe())
-        if outcome.pages:
-            with st.expander(f"{LABELS[source]} page log"):
-                st.dataframe(outcome.pages, hide_index=True)
+        flash("warning" if outcome.warning else "success", outcome.describe())
+    # Rerun so the source cards and results reflect the new data.
+    st.rerun()
 
 
-def _filters() -> SearchCriteria:
+def _filters() -> tuple[SearchCriteria, str]:
     with st.container(border=True):
-        sources = st.pills("Sources", SOURCES, selection_mode="multi", default=list(SOURCES),
-                           format_func=LABELS.get)
+        remember("opp_sources", list(SOURCES))
+        sources = st.pills("Sources", SOURCES, selection_mode="multi", format_func=LABELS.get,
+                           key="opp_sources", on_change=store, args=("opp_sources",))
         c2, c3 = st.columns(2)
-        topic = c2.selectbox("Category", [matching.ALL_TOPICS, *matching.TOPICS])
+        remember("opp_topic", matching.ALL_TOPICS)
+        topic = c2.selectbox("Category", [matching.ALL_TOPICS, *matching.TOPICS], key="opp_topic",
+                             on_change=store, args=("opp_topic",))
+        remember("opp_keyword", "")
         keyword = c3.text_input("Must include keyword", placeholder="e.g. PFAS, biosolids, pump station",
-                                max_chars=100)
-        c4, c5 = st.columns(2)
-        minimum = c4.selectbox("Minimum relevance", list(matching.MINIMUM_RELEVANCE), index=1,
+                                max_chars=100, key="opp_keyword", on_change=store, args=("opp_keyword",))
+        c4, c5, c6 = st.columns([2, 2, 2])
+        remember("opp_minimum", "Medium or higher")
+        minimum = c4.selectbox("Minimum relevance", list(matching.MINIMUM_RELEVANCE), key="opp_minimum",
+                               on_change=store, args=("opp_minimum",),
                                help="Relevance is a keyword and NAICS heuristic, not a verified fit.")
-        deadline = c5.selectbox("Deadline", DEADLINE_FILTERS)
-    return SearchCriteria(tuple(sources), topic, keyword, minimum, deadline)
+        remember("opp_deadline", DEADLINE_FILTERS[0])
+        deadline = c5.selectbox("Deadline", DEADLINE_FILTERS, key="opp_deadline",
+                                on_change=store, args=("opp_deadline",))
+        remember("opp_sort", SORTS[0])
+        sort = c6.selectbox("Sort by", SORTS, key="opp_sort", on_change=store, args=("opp_sort",))
+    return SearchCriteria(tuple(sources or ()), topic, keyword, minimum, deadline), sort
 
 
-def _results(records: list[dict]) -> None:
+def _results(records: list[dict], criteria: SearchCriteria, sort: str) -> None:
     if not records:
         st.info("No notices match these filters. Try a broader category or lower the minimum relevance.")
         return
 
-    sort = st.segmented_control("Sort by", ["Relevance", "Deadline", "Newest"], default="Relevance")
     if sort == "Deadline":
         records = sorted(records, key=lambda r: (r["Days left"] is None, r["Days left"] or 0))
     elif sort == "Newest":
@@ -121,7 +155,7 @@ def _results(records: list[dict]) -> None:
 
     event = st.dataframe(
         records, hide_index=True, column_order=TABLE_COLUMNS, on_select="rerun", selection_mode="single-row",
-        key="opportunity_table",
+        key=table_key("opportunities", criteria, sort, len(records)),
         column_config={
             "Title": st.column_config.TextColumn(width="large"),
             "Days left": st.column_config.NumberColumn(format="%d"),
@@ -129,41 +163,45 @@ def _results(records: list[dict]) -> None:
     )
     st.download_button("Download results (CSV)", to_csv(records), "waterbid_opportunities.csv", "text/csv")
 
-    index = selected_row(event)
-    if index is None:
+    record = selected_row(event, records)
+    if record is None:
         st.caption("Select a row to see details and add it to your watchlist.")
         return
-    _details(records[index])
+    _details(record)
 
 
 def _details(record: dict) -> None:
     with st.container(border=True):
-        st.subheader(record["Title"])
-        st.caption(f"{record['Source']} · {record['Agency'] or 'Agency not listed'} · Notice {record['Notice ID'] or 'n/a'}")
+        st.subheader(md(record["Title"]))
+        st.caption(md(f"{record['Source']} · {record['Agency'] or 'Agency not listed'} · "
+                      f"Notice {record['Notice ID'] or 'n/a'}"))
         c1, c2, c3 = st.columns(3)
-        c1.metric("Due", record["Due date"])
+        days = record["Days left"]
+        c1.metric("Due", record["Due date"],
+                  delta=None if days is None else ("Closed" if days < 0 else f"{days} days left"),
+                  delta_color="off")
         c2.metric("Published", record["Published"] or "Not listed")
         c3.metric("Relevance", f"{record['Relevance']} ({record['Score']})")
-        st.markdown(f"**Why it matched:** {record['Match reasons'] or 'n/a'}")
+        st.markdown(f"**Why it matched:** {md(record['Match reasons'] or 'n/a')}")
         if record["NAICS"]:
-            st.markdown(f"**NAICS:** {record['NAICS']}")
+            st.markdown(f"**NAICS:** {md(record['NAICS'])}")
         if record["Data issues"]:
-            st.warning(f"Data issues: {record['Data issues']}")
-        st.write(record["Description"])
+            st.warning(f"Data issues: {md(record['Data issues'])}")
+        st.markdown(md(record["Description"]))
 
         left, right = st.columns(2)
         left.link_button("Open official notice", record["Official link"], icon=":material/open_in_new:")
         saved = {(item.get("Source"), item.get("Notice ID")) for item in db.load_watchlist()}
         if (record["Source"], record["Notice ID"]) in saved:
             right.success("On your watchlist")
-        elif right.button("Add to watchlist", icon=":material/bookmark_add:", disabled=not record["Notice ID"]):
+        elif right.button("Add to watchlist", icon=":material/bookmark_add:", disabled=not record["Notice ID"],
+                          help=None if record["Notice ID"] else "This notice has no ID, so it can't be tracked."):
             try:
-                db.save_to_watchlist({k: record[k] for k in (
-                    "Source", "Type", "Title", "Agency", "Published", "Due date", "Description",
-                    "Notice ID", "Official link", "NAICS", "Relevance", "Score", "Match reasons")})
+                db.save_to_watchlist({k: record[k] for k in WATCH_FIELDS})
             except ValueError as error:
                 st.error(str(error))
             else:
+                flash("success", f"Added to your watchlist: {md(record['Title'])}")
                 st.rerun()
         st.caption("A future deadline does not confirm a notice is still accepting responses. "
                    "Check the official notice and its amendments.")

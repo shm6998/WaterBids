@@ -74,7 +74,7 @@ def validate_samples(rows: list[dict], period_start: date, period_end: date) -> 
 
         values = {}
         for key, field_name, kwargs in (
-            ("Result", "result", {}),
+            ("Result", "result", {"allow_none": str(row.get("Qualifier") or "") != "Detected"}),
             ("Flow", "flow", {"allow_none": True, "minimum": 0, "exclusive_minimum": True}),
             ("Duration (hours)", "duration", {"allow_none": True, "minimum": 0, "exclusive_minimum": True}),
             ("DL", "detection limit", {"allow_none": True, "minimum": 0}),
@@ -100,7 +100,7 @@ def validate_samples(rows: list[dict], period_start: date, period_end: date) -> 
                 "WaterBid does not substitute zero or the detection limit."
             )
 
-        if sample_date is not None and values.get("Result") is not None:
+        if sample_date is not None and values.get("Result") is not None and qualifier == "Detected":
             samples.append(Sample(sample_date, values["Result"], values["Flow"], values["Duration (hours)"],
                                   qualifier, values["DL"], values["RL"]))
 
@@ -109,6 +109,88 @@ def validate_samples(rows: list[dict], period_start: date, period_end: date) -> 
     if not samples:
         raise ValueError("Enter at least one monitoring result.")
     return samples
+
+
+CSV_COLUMNS = {
+    "Sample Date": ("sample date", "date", "sampled", "collection date", "sample_date"),
+    "Result": ("result", "value", "concentration", "measurement"),
+    "Flow": ("flow", "flow rate"),
+    "Duration (hours)": ("duration (hours)", "duration", "hours", "duration_hours"),
+    "Qualifier": ("qualifier", "result qualifier", "flag"),
+    "DL": ("dl", "detection limit", "mdl"),
+    "RL": ("rl", "reporting limit", "mrl", "pql"),
+}
+MAX_CSV_ROWS = 1000
+MAX_CSV_BYTES = 1_000_000
+CSV_TEMPLATE = ("Sample Date,Result,Flow,Duration (hours),Qualifier,DL,RL\n"
+                "2026-11-03,12.5,1.8,24,Detected,0.5,2\n"
+                "2026-11-10,<2,1.6,24,,,2\n"
+                "2026-11-17,ND,1.7,24,,0.5,2\n")
+
+
+def samples_from_csv(data: bytes) -> list[dict]:
+    """Read lab results from CSV into rows for the sample editor.
+
+    Headers are matched case-insensitively against common lab-report names.
+    ``ND`` or ``<value`` results are recorded with a nondetect qualifier, so
+    they are flagged for permit-specific handling rather than guessed at.
+    """
+    import csv
+    import io
+
+    if len(data) > MAX_CSV_BYTES:
+        raise ValueError("The file is larger than 1 MB. Split it into monthly files.")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("latin-1")
+    reader = csv.DictReader(io.StringIO(text))
+    headers = {h.strip().casefold(): h for h in (reader.fieldnames or []) if h}
+    mapping = {}
+    for column, aliases in CSV_COLUMNS.items():
+        found = next((headers[a] for a in (column.casefold(), *aliases) if a in headers), None)
+        if found:
+            mapping[column] = found
+    missing = [c for c in ("Sample Date", "Result") if c not in mapping]
+    if missing:
+        raise ValueError(f"The file needs {' and '.join(missing)} columns. Download the template for the expected layout.")
+
+    rows = []
+    for number, raw in enumerate(reader, start=2):
+        if number - 1 > MAX_CSV_ROWS:
+            raise ValueError(f"The file has more than {MAX_CSV_ROWS:,} rows.")
+        values = {column: str(raw.get(source) or "").strip() for column, source in mapping.items()}
+        if not any(values.values()):
+            continue
+        result_text = values.get("Result", "")
+        qualifier = values.get("Qualifier") or "Detected"
+        result: object = result_text
+        if result_text.upper() in ("ND", "NOT DETECTED", "U"):
+            qualifier, result = "Not detected (ND)", None
+        elif result_text.startswith("<"):
+            qualifier, result = "Below detection limit", result_text.lstrip("<").strip()
+        if qualifier not in QUALIFIERS:
+            qualifier = {"nd": "Not detected (ND)", "u": "Not detected (ND)", "<": "Below detection limit"}.get(
+                qualifier.casefold(), "Detected")
+        rows.append({
+            "Sample Date": parse_date(values.get("Sample Date")),
+            "Result": _number_or_none(result),
+            "Flow": _number_or_none(values.get("Flow")),
+            "Duration (hours)": _number_or_none(values.get("Duration (hours)")),
+            "Qualifier": qualifier,
+            "DL": _number_or_none(values.get("DL")),
+            "RL": _number_or_none(values.get("RL")),
+        })
+    if not rows:
+        raise ValueError("The file has no sample rows.")
+    return rows
+
+
+def _number_or_none(value: object) -> float | None:
+    try:
+        return parse_number(str(value).replace(",", ""), allow_none=True) if value not in (None, "") else None
+    except ValueError:
+        return None
 
 
 def summary_statistics(values: list[float]) -> dict:
