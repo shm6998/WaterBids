@@ -2,7 +2,7 @@
 
 Business development and compliance tools for water and environmental professionals, built on free public government data.
 
-**Live app:** [waterbid.streamlit.app](https://waterbid.streamlit.app)
+**Live app:** [waterbid.streamlit.app](https://waterbid.streamlit.app/?embed=true)
 
 WaterBid helps small environmental consulting, engineering, and contracting firms:
 
