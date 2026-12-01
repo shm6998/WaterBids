@@ -2,6 +2,8 @@
 
 Business development and compliance tools for water and environmental professionals, built on free public government data.
 
+**Live app:** [waterbid.streamlit.app](https://waterbid.streamlit.app)
+
 WaterBid helps small environmental consulting, engineering, and contracting firms:
 
 - **Find work.** Search contract and grant notices from NYC City Record, SAM.gov, and Grants.gov, scored for environmental relevance.
