@@ -8,6 +8,7 @@ import io
 import json
 import re
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import streamlit as st
@@ -30,6 +31,27 @@ def md(text: object) -> str:
     inject links or images.
     """
     return _MARKDOWN_SPECIAL.sub(r"\\\1", str(text if text is not None else ""))
+
+
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def is_hosted() -> bool:
+    """True on the public website, where developer and scheduling details are hidden.
+
+    Set ``WATERBID_PUBLIC`` to 1 or 0 (environment or secrets) to override the
+    automatic check, which treats any non-local address as public.
+    """
+    flag = (config.get_secret("WATERBID_PUBLIC") or "").strip().lower()
+    if flag in ("1", "true", "yes"):
+        return True
+    if flag in ("0", "false", "no"):
+        return False
+    try:
+        host = (urlparse(st.context.url).hostname or "").lower()
+    except Exception:
+        return False
+    return bool(host) and host not in LOCAL_HOSTS and not host.endswith(".localhost")
 
 
 def page_header(title: str, subtitle: str) -> None:

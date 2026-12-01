@@ -5,7 +5,7 @@ from __future__ import annotations
 import streamlit as st
 
 from ui import navigation
-from ui.common import format_timestamp, md
+from ui.common import format_timestamp, is_hosted, md
 from waterbid import __version__, db, monitor
 from waterbid.search import SearchCriteria, deadline_status, filter_prepared
 from waterbid.sources import GRANTS, NYC, SAM
@@ -63,8 +63,13 @@ def _today(stats: dict) -> None:
     c1.metric("Open now", f"{len(result.records):,}", help="Medium or higher relevance, deadline still open.")
     c2.metric("Closing within 7 days", len(closing))
     c3.metric("Active bids", len(tracked))
-    c4.metric("Deadline monitor", run["age"] if run["status"] != "No history" else "Not run",
-              help=f"Last run: {format_timestamp(run['finished_at'], 'never')}")
+    if is_hosted():
+        latest = max((info.get("last_success") or "" for info in stats.values()), default="")
+        c4.metric("Data updated", monitor.refresh_age_label(latest) if latest else "Never",
+                  help=f"Most recent collection: {format_timestamp(latest, 'never')}")
+    else:
+        c4.metric("Deadline monitor", run["age"] if run["status"] != "No history" else "Not run",
+                  help=f"Last run: {format_timestamp(run['finished_at'], 'never')}")
 
     if due_soon:
         with st.container(border=True):
@@ -73,7 +78,7 @@ def _today(stats: dict) -> None:
                 when = "today" if days == 0 else f"in {days} day{'s' if days != 1 else ''}"
                 st.markdown(f"- {md(item.get('Title') or 'Untitled')}, due **{when}**")
             st.page_link(navigation.PAGES["watchlist"], label="Open watchlist", icon=":material/arrow_forward:")
-    if run["status"] == "Completed with errors":
+    if run["status"] == "Completed with errors" and not is_hosted():
         st.warning("The last deadline monitor run had errors. See **Watchlist → Monitoring health**.")
 
 

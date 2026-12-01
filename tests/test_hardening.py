@@ -170,3 +170,20 @@ def test_lab_csv_template_round_trips_and_flags_nondetects():
 def test_lab_csv_import_rejects_bad_files(data, message):
     with pytest.raises(ValueError, match=message):
         dmr.samples_from_csv(data)
+
+
+# ------------------------------------------------------------ hosted mode
+
+@pytest.mark.parametrize("flag, url, expected", [
+    ("1", "http://localhost:8501/", True),
+    ("0", "https://waterbid.streamlit.app/", False),
+    ("", "https://waterbid.streamlit.app/watchlist", True),
+    ("", "http://localhost:8501/", False),
+    ("", "http://127.0.0.1:8501/", False),
+])
+def test_hosted_mode_detection(monkeypatch, flag, url, expected):
+    import ui.common as common
+
+    monkeypatch.setattr(common.config, "get_secret", lambda name: flag)
+    monkeypatch.setattr(common.st, "context", SimpleNamespace(url=url))
+    assert common.is_hosted() is expected

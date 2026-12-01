@@ -4,7 +4,17 @@ from __future__ import annotations
 
 import streamlit as st
 
-from ui.common import flash, format_timestamp, md, page_header, selected_row, show_flashes, table_key, to_csv
+from ui.common import (
+    flash,
+    format_timestamp,
+    is_hosted,
+    md,
+    page_header,
+    selected_row,
+    show_flashes,
+    table_key,
+    to_csv,
+)
 from waterbid import config, db, ics, monitor
 from waterbid.search import deadline_status
 from waterbid.sources import LABELS
@@ -34,17 +44,22 @@ def _load_items() -> list[dict]:
 
 
 def render() -> None:
-    page_header("Watchlist", "Opportunities you are tracking. The monitor rechecks each deadline at the source.")
+    hosted = is_hosted()
+    page_header("Watchlist", "Opportunities you are tracking. "
+                + ("Use Check deadlines now to re-verify deadlines at the source." if hosted
+                   else "The monitor rechecks each deadline at the source."))
     show_flashes()
 
     items = _load_items()
     counts = db.event_counts()
     active = [i for i in items if i["Pipeline status"] in ACTIVE_STATUSES]
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Active bids", len(active), help=f"Tracked items marked {', '.join(ACTIVE_STATUSES).lower()}.")
-    c2.metric("Due within 7 days", sum(i["Deadline status"] in ("Due today", "Due within 7 days") for i in active))
-    c3.metric("Deadline changes", counts["total"])
-    c4.metric("Alerts pending", counts["pending"])
+    columns = st.columns(3 if hosted else 4)
+    columns[0].metric("Active bids", len(active), help=f"Tracked items marked {', '.join(ACTIVE_STATUSES).lower()}.")
+    columns[1].metric("Due within 7 days",
+                      sum(i["Deadline status"] in ("Due today", "Due within 7 days") for i in active))
+    columns[2].metric("Deadline changes", counts["total"])
+    if not hosted:
+        columns[3].metric("Alerts pending", counts["pending"])
 
     if items:
         _table(items)
@@ -52,7 +67,7 @@ def render() -> None:
         st.info("Nothing tracked yet. Select a notice on the Opportunities page and choose **Add to watchlist**.")
 
     _events()
-    _health()
+    _health(hosted)
 
 
 def _table(items: list[dict]) -> None:
@@ -142,8 +157,8 @@ def _events() -> None:
     } for e in events], hide_index=True)
 
 
-def _health() -> None:
-    st.subheader("Monitoring health")
+def _health(hosted: bool) -> None:
+    st.subheader("Data freshness" if hosted else "Monitoring health")
     stats = db.source_stats()
     columns = st.columns(len(LABELS))
     for column, (source, label) in zip(columns, LABELS.items(), strict=True):
@@ -153,7 +168,8 @@ def _health() -> None:
 
     run = monitor.last_run_status()
     if run["status"] == "No history":
-        st.info("The monitor has not run yet. Schedule `python -m scripts.monitor` or run it below.")
+        if not hosted:
+            st.info("The monitor has not run yet. Schedule `python -m scripts.monitor` or run it below.")
     else:
         message = f"Last run {format_timestamp(run['finished_at'])} ({run['age'].lower()}): {run['status'].lower()}."
         (st.success if run["status"] == "Successful" else st.warning)(message)
