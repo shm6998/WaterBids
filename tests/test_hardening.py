@@ -87,19 +87,19 @@ def test_selected_row_ignores_out_of_range_selection():
 # ------------------------------------------------------- watchlist tracking
 
 def watch(**extra):
-    db.save_to_watchlist({"Source": "NYC City Record", "Notice ID": "P1", "Title": "Design", **extra})
+    db.save_to_watchlist(db.LOCAL_USER, {"Source": "NYC City Record", "Notice ID": "P1", "Title": "Design", **extra})
 
 
 def test_bid_status_and_notes_are_saved_and_validated(temp_db):
     watch()
-    assert db.update_watchlist_tracking("NYC City Record", "P1", "Preparing bid", "  Pre-bid on 12/3  ")
-    saved = db.load_watchlist()[0]
+    assert db.update_watchlist_tracking(db.LOCAL_USER, "NYC City Record", "P1", "Preparing bid", "  Pre-bid on 12/3  ")
+    saved = db.load_watchlist(db.LOCAL_USER)[0]
     assert saved["Pipeline status"] == "Preparing bid" and saved["Notes"] == "Pre-bid on 12/3"
     with pytest.raises(ValueError):
-        db.update_watchlist_tracking("NYC City Record", "P1", "Daydreaming", "")
+        db.update_watchlist_tracking(db.LOCAL_USER, "NYC City Record", "P1", "Daydreaming", "")
     with pytest.raises(ValueError):
-        db.update_watchlist_tracking("NYC City Record", "P1", "Won", "x" * (db.MAX_NOTES_LENGTH + 1))
-    assert not db.update_watchlist_tracking("NYC City Record", "missing", "Won", "")
+        db.update_watchlist_tracking(db.LOCAL_USER, "NYC City Record", "P1", "Won", "x" * (db.MAX_NOTES_LENGTH + 1))
+    assert not db.update_watchlist_tracking(db.LOCAL_USER, "NYC City Record", "missing", "Won", "")
 
 
 def test_monitor_skips_closed_out_bids(temp_db, monkeypatch):

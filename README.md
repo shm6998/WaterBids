@@ -82,6 +82,17 @@ Each run refreshes every watchlisted notice from its source, compares the source
 
 Community Cloud storage is temporary: the database resets whenever the app restarts, and scheduled jobs do not run there. The hosted app works well as a live search and lookup tool. Use **Collect latest notices** after each restart. For a persistent watchlist and automatic deadline alerts, run the monitor on a machine or server with persistent storage.
 
+## Accounts and subscriptions (hosted mode)
+
+On its own, WaterBid is a single-user app. Adding secrets turns on hosted mode for a public website:
+
+- **Sign-in** with Google, Microsoft, or email and password, through Auth0 and Streamlit's built-in login.
+- **Per-account data** in Postgres (Neon): each customer has a private watchlist and saved searches.
+- **WaterBid Pro** ($3/month through Stripe): email alerts when a tracked deadline changes, and saved searches with a daily email of new matching opportunities.
+- **A daily GitHub Actions job** (`.github/workflows/daily.yml`) collects notices, checks every account's deadlines, and sends the emails.
+
+Step-by-step instructions: [docs/hosted-setup.md](docs/hosted-setup.md).
+
 ## Project layout
 
 ```
@@ -92,7 +103,9 @@ waterbid/
   validation.py         Parsing and validation shared by every source
   matching.py           Relevance scoring (keywords and NAICS)
   search.py             Normalize, validate, score, filter, deduplicate
-  db.py                 SQLite storage
+  db.py                 Storage (SQLite locally, Postgres when hosted)
+  accounts.py, billing.py  Sign-in accounts and Stripe subscriptions
+  digest.py             Daily saved-search emails
   monitor.py            Watchlist deadline monitoring
   notifications.py      Alert delivery
   spcc.py, dmr.py       Regulatory screening and calculations

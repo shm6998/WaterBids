@@ -13,9 +13,9 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from waterbid import config, db
+from waterbid import billing, config, db
 from waterbid.http import SourceError
-from waterbid.notifications import Notifier, default_notifier
+from waterbid.notifications import EmailNotifier, Notifier, default_notifier, email_configured
 from waterbid.sources import GRANTS, NYC, SAM, grants, nyc, sam, source_for_label
 from waterbid.validation import parse_datetime, to_utc
 
@@ -94,7 +94,18 @@ def is_active(item: dict) -> bool:
 
 
 def _items_for(watchlist: list[dict], source: str) -> list[dict]:
-    return [item for item in watchlist if source_for_label(item.get("Source")) == source]
+    """Tracked items from one source, once each even if several users track the same notice."""
+    unique: dict[str, dict] = {}
+    for item in watchlist:
+        if source_for_label(item.get("Source")) == source:
+            unique.setdefault(str(item.get("Notice ID") or "").strip(), item)
+    return list(unique.values())
+
+
+def _tracked(user_id: str | None = None) -> list[tuple[str, dict]]:
+    """Active tracked items as (user_id, item), optionally for one user."""
+    return [(owner, item) for owner, item in db.load_all_watchlists()
+            if is_active(item) and (user_id is None or owner == user_id)]
 
 
 def refresh_nyc(watchlist: list[dict]) -> StageResult:
@@ -198,13 +209,13 @@ def _find_source_record(item: dict, source: str, by_key: dict, by_notice: dict) 
     return (found, "") if found else (None, "not found in stored source records")
 
 
-def check_deadlines(now: datetime | None = None) -> StageResult:
+def check_deadlines(now: datetime | None = None, user_id: str | None = None) -> StageResult:
     stage = StageResult("Check deadlines")
-    watchlist = [item for item in db.load_watchlist() if is_active(item)]
+    watchlist = _tracked(user_id)
     indexes = {}
     counts = {"changed": 0, "unchanged": 0, "baselined": 0, "skipped": 0}
 
-    for item in watchlist:
+    for owner, item in watchlist:
         label = f"{item.get('Notice ID') or '?'} ({item.get('Source') or 'unknown source'})"
         source = source_for_label(item.get("Source"))
         if source not in SOURCE_MODULES:
@@ -237,7 +248,7 @@ def check_deadlines(now: datetime | None = None) -> StageResult:
         notice_id = str(item["Notice ID"])
         baseline = item.get("Source deadline")
         if not baseline:
-            db.update_watchlist_metadata(source_label, notice_id, {
+            db.update_watchlist_metadata(owner, source_label, notice_id, {
                 "Source deadline": current, "Source deadline checked": db.utc_now()})
             stage.note(f"{label}: baseline recorded ({current})")
             counts["baselined"] += 1
@@ -249,11 +260,11 @@ def check_deadlines(now: datetime | None = None) -> StageResult:
             counts["skipped"] += 1
             continue
         if baseline_dt == current_dt:
-            db.update_watchlist_metadata(source_label, notice_id, {"Source deadline checked": db.utc_now()})
+            db.update_watchlist_metadata(owner, source_label, notice_id, {"Source deadline checked": db.utc_now()})
             counts["unchanged"] += 1
             continue
 
-        change = db.record_deadline_change(source_label, notice_id, item.get("Title"), baseline, current)
+        change = db.record_deadline_change(owner, source_label, notice_id, item.get("Title"), baseline, current)
         counts["changed"] += 1
         stage.note(f"{label}: deadline changed {baseline} -> {current}"
                    + ("" if change.event_created else " (event already logged)")
@@ -264,40 +275,62 @@ def check_deadlines(now: datetime | None = None) -> StageResult:
     return stage
 
 
-def deliver_notifications(notifier: Notifier) -> StageResult:
-    stage = StageResult(f"Send notifications ({notifier.name})")
-    sent = 0
+def deliver_notifications(local_notifier: Notifier | None = None,
+                          email_notifier: Notifier | None = None) -> StageResult:
+    """Deliver queued deadline changes.
+
+    The single-user install alerts on this computer. Hosted accounts are
+    emailed if they have Pro and a verified address; other accounts still see
+    the change on their Watchlist page, so their events are closed without email.
+    """
+    local_notifier = local_notifier or default_notifier()
+    email_notifier = email_notifier or EmailNotifier()
+    stage = StageResult("Send notifications")
+    sent = skipped = 0
     events = db.pending_events()
     for event in events:
+        if event["user_id"] == db.LOCAL_USER:
+            notifier = local_notifier
+        elif event.get("plan") == "pro" and event.get("email") and event.get("email_verified") and email_configured():
+            notifier = email_notifier
+        else:
+            db.mark_event_notified(event["id"])
+            skipped += 1
+            continue
         try:
             notifier.send(event)
         except Exception as error:  # any delivery failure leaves the event queued
-            stage.fail(f"event {event['id']}: delivery failed ({error}); will retry next run")
+            stage.fail(f"event {event['id']}: delivery failed ({type(error).__name__}); will retry next run")
             continue
         db.mark_event_notified(event["id"])
         sent += 1
-    stage.summary = f"{sent} of {len(events)} pending alerts delivered"
+    stage.summary = f"{sent} of {len(events)} pending alerts delivered" + (
+        f"; {skipped} shown on the website only (no Pro email)" if skipped else "")
     return stage
 
 
 # ------------------------------------------------------------------ run
 
-def run(notifier: Notifier | None = None, now: datetime | None = None, deliver: bool = True) -> list[StageResult]:
+def run(notifier: Notifier | None = None, now: datetime | None = None, deliver: bool = True,
+        user_id: str | None = None, email_notifier: Notifier | None = None) -> list[StageResult]:
     """Run every stage, continuing past failures, and record the outcome.
 
     With ``deliver=False`` detected changes stay queued for the scheduled
-    monitor to deliver, which is what the web interface uses.
+    monitor to deliver, which is what the web interface uses. ``user_id``
+    limits the run to one account's watchlist.
     """
     run_id = uuid.uuid4().hex
-    watchlist = [item for item in db.load_watchlist() if is_active(item)]
+    watchlist = [item for _, item in _tracked(user_id)]
     stages = [
         lambda: refresh_nyc(watchlist),
         lambda: refresh_sam(watchlist, config.get_secret("SAM_API_KEY")),
         lambda: refresh_grants(watchlist),
-        lambda: check_deadlines(now),
+        lambda: check_deadlines(now, user_id),
     ]
     if deliver:
-        stages.append(lambda: deliver_notifications(notifier or default_notifier()))
+        if billing.configured():
+            stages.append(_refresh_subscriptions)
+        stages.append(lambda: deliver_notifications(notifier, email_notifier))
     results = []
     for stage_fn in stages:
         try:
@@ -308,6 +341,12 @@ def run(notifier: Notifier | None = None, now: datetime | None = None, deliver: 
         db.record_monitor_stage(run_id, result.stage, result.succeeded, result.summary)
         results.append(result)
     return results
+
+
+def _refresh_subscriptions() -> StageResult:
+    stage = StageResult("Check subscriptions")
+    stage.summary = f"{billing.refresh_all_plans()} active Pro subscriptions"
+    return stage
 
 
 def last_run_status(now: datetime | None = None) -> dict:

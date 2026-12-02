@@ -1,4 +1,7 @@
-streamlit>=1.50,<2
+streamlit[auth]>=1.50,<2
 requests>=2.31,<3
 reportlab>=4.0,<6
+psycopg[binary]>=3.2,<4
+psycopg-pool>=3.2,<4
+stripe>=11,<18
 winotify>=1.1; sys_platform == "win32"

@@ -1,11 +1,29 @@
+import os
+
 import pytest
 
-from waterbid import config
+from waterbid import config, db
+
+TABLES = ("digest_sent", "saved_searches", "monitor_runs", "deadline_events", "watchlist", "users",
+          "refreshes", "notices")
 
 
-@pytest.fixture
-def temp_db(tmp_path, monkeypatch):
-    """Point every database call at an empty, per-test SQLite file."""
+@pytest.fixture(params=["sqlite", "postgres"])
+def temp_db(request, tmp_path, monkeypatch):
+    """An empty database for one test: a SQLite file, and Postgres when TEST_DATABASE_URL is set."""
+    if request.param == "postgres":
+        url = os.environ.get("TEST_DATABASE_URL")
+        if not url:
+            pytest.skip("Set TEST_DATABASE_URL to run database tests on Postgres.")
+        import psycopg
+
+        with psycopg.connect(url, autocommit=True) as con:
+            for table in TABLES:
+                con.execute(f"DROP TABLE IF EXISTS {table}")
+        db._initialized.discard(url)
+        monkeypatch.setattr(config, "database_url", lambda: url)
+        return url
+    monkeypatch.setattr(config, "database_url", lambda: None)
     path = tmp_path / "waterbid_test.sqlite3"
     monkeypatch.setattr(config, "DB_PATH", path)
     return path

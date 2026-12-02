@@ -17,7 +17,9 @@ from ui.common import (
     table_key,
     to_csv,
 )
+from ui.session import current_user, pro_upsell, sign_in_button
 from waterbid import collect, db, matching
+from waterbid.accounts import User
 from waterbid.http import SourceError
 from waterbid.monitor import refresh_age_label
 from waterbid.search import DEADLINE_FILTERS, PreparedSource, SearchCriteria, filter_prepared, prepare
@@ -44,15 +46,22 @@ def render() -> None:
     page_header("Opportunities", "Environmental contracts and grants from NYC City Record, SAM.gov, and Grants.gov.")
     show_flashes()
 
+    user = current_user()
     stats = db.source_stats()
     _source_status(stats)
-    _collect_panel()
+    if user is not None and user.is_admin:
+        _collect_panel()
+    else:
+        st.caption("Notices are refreshed automatically every morning.")
 
     if not any(stats.get(s, {}).get("count") for s in SOURCES):
-        st.info("No notices have been collected yet. Open **Collect latest notices** above to load data.")
+        st.info("No notices have been collected yet."
+                + (" Open **Collect latest notices** above to load data." if user and user.is_admin else
+                   " Please check back soon."))
         return
 
     criteria, sort = _filters()
+    _saved_search_bar(user, criteria)
     try:
         result = filter_prepared(prepared_sources(criteria.sources), criteria)
     except ValueError as error:
@@ -66,7 +75,7 @@ def render() -> None:
     c2.metric("Valid notices", f"{accepted:,}", help="Notices that passed validation (see Data quality below).")
     c3.metric("Matches", f"{len(result.records):,}")
 
-    _results(result.records, criteria, sort)
+    _results(result.records, criteria, sort, user)
     _quality(result.reports)
 
 
@@ -143,7 +152,7 @@ def _filters() -> tuple[SearchCriteria, str]:
     return SearchCriteria(tuple(sources or ()), topic, keyword, minimum, deadline), sort
 
 
-def _results(records: list[dict], criteria: SearchCriteria, sort: str) -> None:
+def _results(records: list[dict], criteria: SearchCriteria, sort: str, user: User | None) -> None:
     if not records:
         st.info("No notices match these filters. Try a broader category or lower the minimum relevance.")
         return
@@ -167,10 +176,10 @@ def _results(records: list[dict], criteria: SearchCriteria, sort: str) -> None:
     if record is None:
         st.caption("Select a row to see details and add it to your watchlist.")
         return
-    _details(record)
+    _details(record, user)
 
 
-def _details(record: dict) -> None:
+def _details(record: dict, user: User | None) -> None:
     with st.container(border=True):
         st.subheader(md(record["Title"]))
         st.caption(md(f"{record['Source']} · {record['Agency'] or 'Agency not listed'} · "
@@ -191,13 +200,16 @@ def _details(record: dict) -> None:
 
         left, right = st.columns(2)
         left.link_button("Open official notice", record["Official link"], icon=":material/open_in_new:")
-        saved = {(item.get("Source"), item.get("Notice ID")) for item in db.load_watchlist()}
-        if (record["Source"], record["Notice ID"]) in saved:
+        if user is None:
+            with right:
+                sign_in_button("Sign in to track this", key="sign_in_track")
+        elif (record["Source"], record["Notice ID"]) in {
+                (item.get("Source"), item.get("Notice ID")) for item in db.load_watchlist(user.user_id)}:
             right.success("On your watchlist")
         elif right.button("Add to watchlist", icon=":material/bookmark_add:", disabled=not record["Notice ID"],
                           help=None if record["Notice ID"] else "This notice has no ID, so it can't be tracked."):
             try:
-                db.save_to_watchlist({k: record[k] for k in WATCH_FIELDS})
+                db.save_to_watchlist(user.user_id, {k: record[k] for k in WATCH_FIELDS})
             except ValueError as error:
                 st.error(str(error))
             else:
@@ -205,6 +217,51 @@ def _details(record: dict) -> None:
                 st.rerun()
         st.caption("A future deadline does not confirm a notice is still accepting responses. "
                    "Check the official notice and its amendments.")
+
+
+FILTER_KEYS = {"sources": "opp_sources", "topic": "opp_topic", "keyword": "opp_keyword",
+               "minimum_relevance": "opp_minimum", "deadline_filter": "opp_deadline"}
+
+
+def _apply_saved_search(user_id: str) -> None:
+    """Load a saved search into the filters (runs before the widgets are rebuilt)."""
+    choice = st.session_state.get("opp_saved_choice")
+    match = next((s for s in db.list_saved_searches(user_id) if s["id"] == choice), None)
+    if match is None:
+        return
+    try:
+        criteria = SearchCriteria.from_dict(match["criteria"]).to_dict()
+    except ValueError:
+        return
+    for field, key in FILTER_KEYS.items():
+        st.session_state[key] = criteria[field]
+        st.session_state[f"_kept_{key}"] = criteria[field]
+
+
+def _saved_search_bar(user: User | None, criteria: SearchCriteria) -> None:
+    if user is None:
+        return
+    searches = db.list_saved_searches(user.user_id)
+    left, right = st.columns([3, 2])
+    if searches:
+        names = {s["id"]: s["name"] for s in searches}
+        left.selectbox("Saved searches", list(names), format_func=names.get, index=None,
+                       placeholder="Load a saved search…", key="opp_saved_choice",
+                       on_change=_apply_saved_search, args=(user.user_id,))
+    with right.popover("Save this search", icon=":material/bookmark_add:", width="stretch"):
+        if not user.is_pro:
+            pro_upsell("Saved searches with daily email")
+            return
+        name = st.text_input("Name", max_chars=80, placeholder="e.g. NY wastewater and PFAS")
+        alerts = st.checkbox("Email me new matches every morning", value=True)
+        if st.button("Save", type="primary"):
+            try:
+                db.create_saved_search(user.user_id, name, criteria.to_dict(), alerts)
+            except ValueError as error:
+                st.error(str(error))
+            else:
+                flash("success", f"Saved search created: {md(name)}")
+                st.rerun()
 
 
 def _quality(reports) -> None:

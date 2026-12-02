@@ -15,7 +15,9 @@ from ui.common import (
     table_key,
     to_csv,
 )
+from ui.session import require_user
 from waterbid import config, db, ics, monitor
+from waterbid.accounts import User
 from waterbid.search import deadline_status
 from waterbid.sources import LABELS
 
@@ -25,9 +27,9 @@ COLUMNS = ["Deadline status", "Days left", "Pipeline status", "Title", "Agency",
            "Source"]
 
 
-def _load_items() -> list[dict]:
+def _load_items(user: User) -> list[dict]:
     items = []
-    for item in db.load_watchlist():
+    for item in db.load_watchlist(user.user_id):
         status, days = deadline_status(item.get("Due date", ""))
         items.append({
             **item,
@@ -49,9 +51,12 @@ def render() -> None:
                 + ("Use Check deadlines now to re-verify deadlines at the source." if hosted
                    else "The monitor rechecks each deadline at the source."))
     show_flashes()
+    user = require_user("keep a watchlist")
+    if user is None:
+        return
 
-    items = _load_items()
-    counts = db.event_counts()
+    items = _load_items(user)
+    counts = db.event_counts(user.user_id)
     active = [i for i in items if i["Pipeline status"] in ACTIVE_STATUSES]
     columns = st.columns(3 if hosted else 4)
     columns[0].metric("Active bids", len(active), help=f"Tracked items marked {', '.join(ACTIVE_STATUSES).lower()}.")
@@ -62,15 +67,15 @@ def render() -> None:
         columns[3].metric("Alerts pending", counts["pending"])
 
     if items:
-        _table(items)
+        _table(items, user)
     else:
         st.info("Nothing tracked yet. Select a notice on the Opportunities page and choose **Add to watchlist**.")
 
-    _events()
-    _health(hosted)
+    _events(user)
+    _health(hosted, user)
 
 
-def _table(items: list[dict]) -> None:
+def _table(items: list[dict], user: User) -> None:
     view = st.segmented_control("Show", ["Active", "All", "Closed out"], default="Active", key="watch_view") or "Active"
     if view == "Active":
         shown = [i for i in items if i["Pipeline status"] in ACTIVE_STATUSES]
@@ -100,10 +105,10 @@ def _table(items: list[dict]) -> None:
     if item is None:
         st.caption("Select a row to update its bid status, add notes, or remove it.")
         return
-    _details(item)
+    _details(item, user)
 
 
-def _details(item: dict) -> None:
+def _details(item: dict, user: User) -> None:
     with st.container(border=True):
         st.subheader(md(item["Title"]))
         st.caption(md(f"{item['Source']} · Notice {item['Notice ID']} · last verified "
@@ -126,7 +131,7 @@ def _details(item: dict) -> None:
                                  placeholder="Team assignments, pre-bid meeting, questions for the agency…")
             if st.form_submit_button("Save", type="primary"):
                 try:
-                    db.update_watchlist_tracking(item["Source"], item["Notice ID"], pipeline, notes)
+                    db.update_watchlist_tracking(user.user_id, item["Source"], item["Notice ID"], pipeline, notes)
                 except ValueError as error:
                     st.error(str(error))
                 else:
@@ -139,13 +144,13 @@ def _details(item: dict) -> None:
         if item.get("Official link"):
             left.link_button("Open official notice", item["Official link"], icon=":material/open_in_new:")
         if right.button("Remove from watchlist", icon=":material/delete:", key=f"remove_{key}"):
-            db.remove_from_watchlist(item["Source"], item["Notice ID"])
+            db.remove_from_watchlist(user.user_id, item["Source"], item["Notice ID"])
             flash("info", f"Removed: {md(item['Title'])}")
             st.rerun()
 
 
-def _events() -> None:
-    events = db.recent_events()
+def _events(user: User) -> None:
+    events = db.recent_events(user.user_id)
     st.subheader("Deadline changes")
     if not events:
         st.caption("No deadline changes have been detected.")
@@ -157,7 +162,7 @@ def _events() -> None:
     } for e in events], hide_index=True)
 
 
-def _health(hosted: bool) -> None:
+def _health(hosted: bool, user: User) -> None:
     st.subheader("Data freshness" if hosted else "Monitoring health")
     stats = db.source_stats()
     columns = st.columns(len(LABELS))
@@ -183,7 +188,7 @@ def _health(hosted: bool) -> None:
                  help="Refreshes tracked notices and records any deadline changes. "
                       "Alerts are sent by the scheduled monitor."):
         with st.spinner("Refreshing tracked notices…"):
-            results = monitor.run(deliver=False)
+            results = monitor.run(deliver=False, user_id=user.user_id)
         for result in results:
             flash("success" if result.succeeded else "warning", f"{result.stage}: {result.summary}")
         st.rerun()

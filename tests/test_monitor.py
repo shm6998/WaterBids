@@ -1,6 +1,5 @@
 """Deadline monitoring: freshness, baselines, change events, and retries."""
 
-import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -16,12 +15,12 @@ def watch_nyc(**overrides):
     record = {"Source": "NYC City Record", "Title": "GI design", "Notice ID": "82627P0002",
               "Due date": "2026-11-18", "Official link": "https://example.test"}
     record.update(overrides)
-    db.save_to_watchlist(record)
+    db.save_to_watchlist(db.LOCAL_USER, record)
 
 
 def store_nyc(due, fetched_at):
     db.store_notices(NYC, [nyc_raw(due_date=due)], nyc.notice_key)
-    with sqlite3.connect(db.config.DB_PATH) as con:
+    with db.connect() as con:
         con.execute("UPDATE notices SET fetched_at = ?", (fetched_at,))
 
 
@@ -55,8 +54,8 @@ def test_first_check_records_baseline(temp_db):
     store_nyc("2026-11-18T16:00:00.000", iso(1))
     stage = monitor.check_deadlines(NOW)
     assert "1 baselined" in stage.summary
-    assert db.load_watchlist()[0]["Source deadline"] == "2026-11-18T16:00:00.000"
-    assert db.event_counts()["total"] == 0
+    assert db.load_watchlist(db.LOCAL_USER)[0]["Source deadline"] == "2026-11-18T16:00:00.000"
+    assert db.event_counts(db.LOCAL_USER)["total"] == 0
 
 
 def test_change_creates_event_and_advances_baseline_once(temp_db):
@@ -64,31 +63,31 @@ def test_change_creates_event_and_advances_baseline_once(temp_db):
     store_nyc("2026-11-25T16:00:00.000", iso(1))
 
     monitor.check_deadlines(NOW)
-    saved = db.load_watchlist()[0]
+    saved = db.load_watchlist(db.LOCAL_USER)[0]
     assert saved["Source deadline"] == "2026-11-25T16:00:00.000"
     assert saved["Due date"] == "2026-11-25"
-    assert db.event_counts() == {"total": 1, "pending": 1}
+    assert db.event_counts(db.LOCAL_USER) == {"total": 1, "pending": 1}
 
     # A second run sees the same deadline: no duplicate event, but the check time advances.
-    before = db.load_watchlist()[0]["Source deadline checked"]
-    with sqlite3.connect(db.config.DB_PATH) as con:
-        con.execute("UPDATE watchlist SET payload = json_set(payload, '$.\"Source deadline checked\"', '2000-01-01')")
+    before = db.load_watchlist(db.LOCAL_USER)[0]["Source deadline checked"]
+    db.update_watchlist_metadata(db.LOCAL_USER, "NYC City Record", "82627P0002",
+                                 {"Source deadline checked": "2000-01-01"})
     stage = monitor.check_deadlines(NOW)
     assert "1 unchanged" in stage.summary
-    assert db.event_counts()["total"] == 1
-    assert db.load_watchlist()[0]["Source deadline checked"] >= before
+    assert db.event_counts(db.LOCAL_USER)["total"] == 1
+    assert db.load_watchlist(db.LOCAL_USER)[0]["Source deadline checked"] >= before
 
     # A later verified change produces a second event.
     store_nyc("2026-12-02T16:00:00.000", iso(1))
     monitor.check_deadlines(NOW)
-    assert db.event_counts()["total"] == 2
+    assert db.event_counts(db.LOCAL_USER)["total"] == 2
 
 
 def test_same_day_time_change_is_detected(temp_db):
     watch_nyc(**{"Source deadline": "2026-11-18T16:00:00.000"})
     store_nyc("2026-11-18T11:00:00.000", iso(1))
     monitor.check_deadlines(NOW)
-    assert db.event_counts()["total"] == 1
+    assert db.event_counts(db.LOCAL_USER)["total"] == 1
 
 
 @pytest.mark.parametrize("fetched_at", [iso(96), iso(-24), "", "NOT-A-VALID-DATE"])
@@ -97,16 +96,16 @@ def test_untrusted_records_never_change_the_baseline(temp_db, fetched_at):
     store_nyc("2026-11-25T16:00:00.000", fetched_at)
     stage = monitor.check_deadlines(NOW)
     assert "1 skipped" in stage.summary
-    assert db.load_watchlist()[0]["Source deadline"] == "2026-11-18T16:00:00.000"
-    assert db.event_counts()["total"] == 0
+    assert db.load_watchlist(db.LOCAL_USER)[0]["Source deadline"] == "2026-11-18T16:00:00.000"
+    assert db.event_counts(db.LOCAL_USER)["total"] == 0
 
 
 def test_baseline_only_advances_from_expected_value(temp_db):
     watch_nyc(**{"Source deadline": "2026-11-20T16:00:00.000"})
-    change = db.record_deadline_change("NYC City Record", "82627P0002", "GI design",
+    change = db.record_deadline_change(db.LOCAL_USER, "NYC City Record", "82627P0002", "GI design",
                                        "2026-11-18T16:00:00.000", "2026-11-25T16:00:00.000")
     assert change.event_created and not change.baseline_advanced
-    assert db.load_watchlist()[0]["Source deadline"] == "2026-11-20T16:00:00.000"
+    assert db.load_watchlist(db.LOCAL_USER)[0]["Source deadline"] == "2026-11-20T16:00:00.000"
 
 
 class FlakyNotifier:
@@ -123,16 +122,16 @@ class FlakyNotifier:
 
 
 def test_failed_notifications_stay_queued_then_retry(temp_db):
-    db.record_deadline_change("NYC City Record", "X1", "Contract", "2026-11-18", "2026-11-25")
+    db.record_deadline_change(db.LOCAL_USER, "NYC City Record", "X1", "Contract", "2026-11-18", "2026-11-25")
 
     stage = monitor.deliver_notifications(FlakyNotifier(fail=True))
     assert not stage.succeeded
-    assert db.event_counts()["pending"] == 1
+    assert db.event_counts(db.LOCAL_USER)["pending"] == 1
 
     notifier = FlakyNotifier(fail=False)
     stage = monitor.deliver_notifications(notifier)
     assert stage.succeeded and notifier.sent == [1]
-    assert db.event_counts()["pending"] == 0
+    assert db.event_counts(db.LOCAL_USER)["pending"] == 0
 
 
 def test_run_records_every_stage_even_when_one_fails(temp_db, monkeypatch):
@@ -153,13 +152,13 @@ def test_run_records_every_stage_even_when_one_fails(temp_db, monkeypatch):
 
 def test_watchlist_requires_notice_id(temp_db):
     with pytest.raises(ValueError):
-        db.save_to_watchlist({"Source": "NYC City Record", "Notice ID": "Not listed"})
+        db.save_to_watchlist(db.LOCAL_USER, {"Source": "NYC City Record", "Notice ID": "Not listed"})
 
 
 def test_metadata_updates_are_restricted(temp_db):
     watch_nyc()
     with pytest.raises(ValueError):
-        db.update_watchlist_metadata("NYC City Record", "82627P0002", {"Title": "hijack"})
+        db.update_watchlist_metadata(db.LOCAL_USER, "NYC City Record", "82627P0002", {"Title": "hijack"})
 
 
 def test_store_skips_records_without_ids(temp_db):

@@ -26,6 +26,11 @@ REFRESH_CURRENT_HOURS = 24
 REFRESH_AGING_HOURS = 72
 
 
+def database_url() -> str | None:
+    """Postgres connection string for the hosted, multi-user deployment, if configured."""
+    return get_secret("DATABASE_URL")
+
+
 def get_secret(name: str) -> str | None:
     """Look up a secret from the environment, then Streamlit secrets.
 

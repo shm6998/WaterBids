@@ -6,6 +6,7 @@ import streamlit as st
 
 from ui import navigation
 from ui.common import format_timestamp, is_hosted, md
+from ui.session import current_user
 from waterbid import __version__, db, monitor
 from waterbid.search import SearchCriteria, deadline_status, filter_prepared
 from waterbid.sources import GRANTS, NYC, SAM
@@ -51,8 +52,9 @@ def _today(stats: dict) -> None:
     result = filter_prepared(prepared_sources(sources), SearchCriteria(sources=sources, deadline_filter="Open only"))
     closing = [r for r in result.records if r["Days left"] is not None and r["Days left"] <= 7]
 
+    user = current_user()
     tracked = []
-    for item in db.load_watchlist():
+    for item in db.load_watchlist(user.user_id) if user else []:
         if (item.get("Pipeline status") or "Reviewing") in ACTIVE:
             status, days = deadline_status(item.get("Due date", ""))
             tracked.append((days, item))
@@ -85,8 +87,11 @@ def _today(stats: dict) -> None:
 def _getting_started() -> None:
     with st.container(border=True):
         st.markdown("**Getting started**")
-        st.markdown("1. Open **Opportunities** and use **Collect latest notices** to load current contracts and "
-                    "grants.\n2. Add promising notices to your **Watchlist** to track deadlines and bid status.\n"
+        user = current_user()
+        first = ("Open **Opportunities** and use **Collect latest notices** to load current contracts and grants."
+                 if user is not None and user.is_admin else
+                 "Open **Opportunities** to browse current contracts and grants (refreshed every morning).")
+        st.markdown(f"1. {first}\n2. Add promising notices to your **Watchlist** to track deadlines and bid status.\n"
                     "3. Use **Facility lookup**, **SPCC screening**, and the **DMR assistant** for compliance work. "
                     "They work right away.")
         st.page_link(navigation.PAGES["opportunities"], label="Go to Opportunities", icon=":material/arrow_forward:")

@@ -4,7 +4,9 @@ import logging
 
 import streamlit as st
 
-from ui import awards, dmr_page, facilities, navigation, opportunities, overview, spcc_page, watchlist
+from ui import account, awards, dmr_page, facilities, navigation, opportunities, overview, spcc_page, watchlist
+from ui.common import md
+from ui.session import accounts_enabled, current_user, sign_in_button
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -21,11 +23,24 @@ navigation.PAGES.update(
                        url_path="facilities"),
     spcc=st.Page(spcc_page.render, title="SPCC screening", icon=":material/oil_barrel:", url_path="spcc"),
     dmr=st.Page(dmr_page.render, title="DMR assistant", icon=":material/calculate:", url_path="dmr"),
+    account=st.Page(account.render, title="Account", icon=":material/account_circle:", url_path="account"),
 )
 
 pages = navigation.PAGES
-st.navigation({
+page = st.navigation({
     "": [pages["overview"]],
     "Business development": [pages["opportunities"], pages["watchlist"], pages["awards"]],
     "Compliance": [pages["facilities"], pages["spcc"], pages["dmr"]],
-}).run()
+    "Settings": [pages["account"]],
+})
+
+if accounts_enabled():
+    with st.sidebar:
+        user = current_user()
+        if user is None:
+            sign_in_button(key="sidebar_sign_in")
+        else:
+            st.caption(md(f"Signed in as {user.email or user.display_name}"))
+            st.badge("Pro" if user.is_pro else "Free plan", color="green" if user.is_pro else "gray")
+
+page.run()

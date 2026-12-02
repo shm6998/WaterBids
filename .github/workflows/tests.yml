@@ -10,6 +10,19 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.11", "3.13"]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: waterbid
+          POSTGRES_PASSWORD: waterbid
+          POSTGRES_DB: waterbid_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U waterbid" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # Runs every database test on Postgres as well as SQLite.
+      TEST_DATABASE_URL: postgresql://waterbid:waterbid@localhost:5432/waterbid_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

@@ -42,6 +42,25 @@ class SearchCriteria:
         return self
 
 
+    def to_dict(self) -> dict:
+        return {"sources": list(self.sources), "topic": self.topic, "keyword": self.keyword,
+                "minimum_relevance": self.minimum_relevance, "deadline_filter": self.deadline_filter}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> SearchCriteria:
+        """Rebuild saved criteria, rejecting anything a stored record should not contain."""
+        if not isinstance(data, dict):
+            raise ValueError("Saved search criteria are unreadable.")
+        defaults = cls()
+        return cls(
+            sources=tuple(data.get("sources") or defaults.sources),
+            topic=str(data.get("topic") or defaults.topic),
+            keyword=str(data.get("keyword") or ""),
+            minimum_relevance=str(data.get("minimum_relevance") or defaults.minimum_relevance),
+            deadline_filter=str(data.get("deadline_filter") or defaults.deadline_filter),
+        ).validated()
+
+
 @dataclass
 class SearchResult:
     records: list[dict] = field(default_factory=list)

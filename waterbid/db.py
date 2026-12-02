@@ -1,12 +1,19 @@
-"""SQLite persistence for notices, the watchlist, deadline events, and monitor runs.
+"""Persistence for notices, accounts, watchlists, saved searches, and monitor runs.
 
-The schema is backward compatible with databases created by WaterBid 2.x.
+Uses SQLite by default (a single-user install on one computer) and Postgres
+when ``DATABASE_URL`` is set (the hosted, multi-user website). Queries are
+written once with ``?`` placeholders and translated for Postgres.
+
+Every watchlist entry, deadline event, and saved search belongs to a user.
+Single-user installs use ``LOCAL_USER``; older SQLite databases are migrated to
+it automatically.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,82 +23,158 @@ from pathlib import Path
 from waterbid import config
 from waterbid.validation import parse_date
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS notices (
-    source      TEXT NOT NULL,
-    notice_id   TEXT NOT NULL,
-    payload     TEXT NOT NULL,
-    fetched_at  TEXT NOT NULL,
-    PRIMARY KEY (source, notice_id)
-);
-
-CREATE TABLE IF NOT EXISTS refreshes (
-    source        TEXT PRIMARY KEY,
-    last_success  TEXT NOT NULL,
-    records       INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS watchlist (
-    source     TEXT NOT NULL,
-    notice_id  TEXT NOT NULL,
-    payload    TEXT NOT NULL,
-    saved_at   TEXT NOT NULL,
-    PRIMARY KEY (source, notice_id)
-);
-
-CREATE TABLE IF NOT EXISTS deadline_events (
-    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-    source             TEXT NOT NULL,
-    notice_id          TEXT NOT NULL,
-    title              TEXT,
-    previous_deadline  TEXT NOT NULL,
-    current_deadline   TEXT NOT NULL,
-    detected_at        TEXT NOT NULL,
-    notified           INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (source, notice_id, previous_deadline, current_deadline)
-);
-
-CREATE TABLE IF NOT EXISTS monitor_runs (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id       TEXT NOT NULL,
-    stage        TEXT NOT NULL,
-    succeeded    INTEGER NOT NULL,
-    summary      TEXT,
-    finished_at  TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_notices_source_fetched ON notices (source, fetched_at);
-CREATE INDEX IF NOT EXISTS idx_events_pending ON deadline_events (notified);
-CREATE INDEX IF NOT EXISTS idx_monitor_runs_run ON monitor_runs (run_id);
-"""
-
+LOCAL_USER = "local"
+PIPELINE_STATUSES = ("Reviewing", "Preparing bid", "Submitted", "Won", "Lost", "Not pursuing")
+MAX_NOTES_LENGTH = 2000
+MAX_SAVED_SEARCHES = 10
 # Watchlist payload fields the monitor is allowed to rewrite.
 METADATA_FIELDS = {"Source deadline", "Source deadline checked"}
 
-_initialized: set[Path] = set()
+_TABLES = """
+CREATE TABLE IF NOT EXISTS notices (
+    source TEXT NOT NULL, notice_id TEXT NOT NULL, payload TEXT NOT NULL, fetched_at TEXT NOT NULL,
+    PRIMARY KEY (source, notice_id));
+CREATE TABLE IF NOT EXISTS refreshes (
+    source TEXT PRIMARY KEY, last_success TEXT NOT NULL, records INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS users (
+    user_id TEXT PRIMARY KEY, email TEXT, name TEXT, email_verified INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, last_seen TEXT NOT NULL, stripe_customer_id TEXT,
+    plan TEXT NOT NULL DEFAULT 'free', plan_checked_at TEXT);
+CREATE TABLE IF NOT EXISTS watchlist (
+    user_id TEXT NOT NULL, source TEXT NOT NULL, notice_id TEXT NOT NULL, payload TEXT NOT NULL,
+    saved_at TEXT NOT NULL, PRIMARY KEY (user_id, source, notice_id));
+CREATE TABLE IF NOT EXISTS deadline_events (
+    id {serial}, user_id TEXT NOT NULL, source TEXT NOT NULL, notice_id TEXT NOT NULL, title TEXT,
+    previous_deadline TEXT NOT NULL, current_deadline TEXT NOT NULL, detected_at TEXT NOT NULL,
+    notified INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (user_id, source, notice_id, previous_deadline, current_deadline));
+CREATE TABLE IF NOT EXISTS monitor_runs (
+    id {serial}, run_id TEXT NOT NULL, stage TEXT NOT NULL, succeeded INTEGER NOT NULL, summary TEXT,
+    finished_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS saved_searches (
+    id {serial}, user_id TEXT NOT NULL, name TEXT NOT NULL, criteria TEXT NOT NULL,
+    email_alerts INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, last_digest_at TEXT);
+CREATE TABLE IF NOT EXISTS digest_sent (
+    search_id BIGINT NOT NULL, source TEXT NOT NULL, notice_id TEXT NOT NULL, sent_at TEXT NOT NULL,
+    PRIMARY KEY (search_id, source, notice_id));
+CREATE INDEX IF NOT EXISTS idx_notices_source_fetched ON notices (source, fetched_at);
+CREATE INDEX IF NOT EXISTS idx_events_pending ON deadline_events (notified);
+CREATE INDEX IF NOT EXISTS idx_events_user ON deadline_events (user_id);
+CREATE INDEX IF NOT EXISTS idx_monitor_runs_run ON monitor_runs (run_id);
+CREATE INDEX IF NOT EXISTS idx_saved_searches_user ON saved_searches (user_id);
+"""
+_SERIAL = {"sqlite": "INTEGER PRIMARY KEY AUTOINCREMENT", "postgres": "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"}
+
+_initialized: set[str] = set()
+_pools: dict[str, object] = {}
+_pool_lock = threading.Lock()
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+class Connection:
+    """A thin wrapper so the same SQL runs on SQLite and Postgres."""
+
+    def __init__(self, raw, dialect: str):
+        self.raw, self.dialect = raw, dialect
+
+    def execute(self, sql: str, params: Iterable = ()):
+        if self.dialect == "postgres":
+            sql = sql.replace("?", "%s")
+        return self.raw.execute(sql, tuple(params))
+
+    def rows(self, sql: str, params: Iterable = ()) -> list[dict]:
+        cursor = self.execute(sql, params)
+        columns = [d[0] for d in cursor.description]
+        return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
+
+    def one(self, sql: str, params: Iterable = ()) -> tuple | None:
+        return self.execute(sql, params).fetchone()
+
+
+def backend() -> str:
+    return "postgres" if config.database_url() else "sqlite"
+
+
 @contextmanager
-def connect(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
-    """Open a connection, create the schema on first use, and commit on success."""
-    path = Path(db_path or config.DB_PATH)
+def connect() -> Iterator[Connection]:
+    """A connection with the schema in place; commits on success, rolls back on error."""
+    url = config.database_url()
+    if url:
+        with _postgres_pool(url).connection() as raw:
+            con = Connection(raw, "postgres")
+            if url not in _initialized:
+                _create_schema(con)
+                _initialized.add(url)
+            yield con
+        return
+
+    path = Path(config.DB_PATH)
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path, timeout=10)
+    raw = sqlite3.connect(path, timeout=10)
     try:
-        con.execute("PRAGMA busy_timeout = 10000")
-        if path not in _initialized:
+        raw.execute("PRAGMA busy_timeout = 10000")
+        con = Connection(raw, "sqlite")
+        if str(path) not in _initialized:
             # WAL lets the web app read while the scheduled monitor is writing.
-            con.execute("PRAGMA journal_mode = WAL")
-            con.executescript(SCHEMA)
-            _initialized.add(path)
-        with con:
+            raw.execute("PRAGMA journal_mode = WAL")
+            with raw:
+                _migrate_sqlite(raw)
+                _create_schema(con)
+            _initialized.add(str(path))
+        with raw:
             yield con
     finally:
-        con.close()
+        raw.close()
+
+
+def _postgres_pool(url: str):
+    with _pool_lock:
+        if url not in _pools:
+            from psycopg_pool import ConnectionPool
+
+            # check_connection replaces connections the server closed while idle
+            # (Neon suspends idle databases).
+            _pools[url] = ConnectionPool(url, min_size=1, max_size=5, open=True, timeout=30,
+                                         check=ConnectionPool.check_connection)
+        return _pools[url]
+
+
+def _create_schema(con: Connection) -> None:
+    for statement in _TABLES.format(serial=_SERIAL[con.dialect]).split(";"):
+        if statement.strip():
+            con.execute(statement)
+
+
+def _migrate_sqlite(raw: sqlite3.Connection) -> None:
+    """Give pre-accounts tables a user_id column, assigning existing rows to the local user."""
+    def columns(table: str) -> list[str]:
+        return [row[1] for row in raw.execute(f"PRAGMA table_info({table})")]
+
+    watch = columns("watchlist")
+    if watch and "user_id" not in watch:
+        raw.execute("ALTER TABLE watchlist RENAME TO watchlist_v2")
+        raw.execute("""CREATE TABLE watchlist (
+            user_id TEXT NOT NULL, source TEXT NOT NULL, notice_id TEXT NOT NULL, payload TEXT NOT NULL,
+            saved_at TEXT NOT NULL, PRIMARY KEY (user_id, source, notice_id))""")
+        raw.execute("INSERT INTO watchlist SELECT ?, source, notice_id, payload, saved_at FROM watchlist_v2",
+                    (LOCAL_USER,))
+        raw.execute("DROP TABLE watchlist_v2")
+
+    events = columns("deadline_events")
+    if events and "user_id" not in events:
+        raw.execute("ALTER TABLE deadline_events RENAME TO deadline_events_v2")
+        raw.execute("""CREATE TABLE deadline_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, source TEXT NOT NULL,
+            notice_id TEXT NOT NULL, title TEXT, previous_deadline TEXT NOT NULL, current_deadline TEXT NOT NULL,
+            detected_at TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (user_id, source, notice_id, previous_deadline, current_deadline))""")
+        raw.execute("""INSERT INTO deadline_events
+            SELECT id, ?, source, notice_id, title, previous_deadline, current_deadline, detected_at, notified
+            FROM deadline_events_v2""", (LOCAL_USER,))
+        raw.execute("DROP TABLE deadline_events_v2")
 
 
 # ---------------------------------------------------------------- notices
@@ -102,8 +185,7 @@ class StoreResult:
     skipped: int
 
 
-def store_notices(source: str, records: Iterable[dict],
-                  key_for: Callable[[dict], str | None]) -> StoreResult:
+def store_notices(source: str, records: Iterable[dict], key_for: Callable[[dict], str | None]) -> StoreResult:
     """Upsert raw source records. Records without a stable ID are skipped.
 
     Existing records are never deleted; a refresh only adds or updates.
@@ -117,51 +199,43 @@ def store_notices(source: str, records: Iterable[dict],
                 skipped += 1
                 continue
             con.execute(
-                """
-                INSERT INTO notices (source, notice_id, payload, fetched_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT (source, notice_id)
-                DO UPDATE SET payload = excluded.payload, fetched_at = excluded.fetched_at
-                """,
+                """INSERT INTO notices (source, notice_id, payload, fetched_at) VALUES (?, ?, ?, ?)
+                   ON CONFLICT (source, notice_id)
+                   DO UPDATE SET payload = excluded.payload, fetched_at = excluded.fetched_at""",
                 (source, key, json.dumps(record, ensure_ascii=False), now),
             )
             saved += 1
         if saved:
             con.execute(
-                """
-                INSERT INTO refreshes (source, last_success, records) VALUES (?, ?, ?)
-                ON CONFLICT (source)
-                DO UPDATE SET last_success = excluded.last_success, records = excluded.records
-                """,
+                """INSERT INTO refreshes (source, last_success, records) VALUES (?, ?, ?)
+                   ON CONFLICT (source)
+                   DO UPDATE SET last_success = excluded.last_success, records = excluded.records""",
                 (source, now, saved),
             )
     return StoreResult(saved, skipped)
 
 
 def load_notices(source: str, limit: int | None = None) -> list[dict]:
+    sql = "SELECT payload FROM notices WHERE source = ? ORDER BY fetched_at DESC"
+    params: tuple = (source,)
+    if limit is not None:
+        sql, params = sql + " LIMIT ?", (source, limit)
     with connect() as con:
-        rows = con.execute(
-            "SELECT payload FROM notices WHERE source = ? ORDER BY fetched_at DESC LIMIT ?",
-            (source, -1 if limit is None else limit),
-        ).fetchall()
+        rows = con.execute(sql, params).fetchall()
     return [json.loads(payload) for (payload,) in rows]
 
 
 def load_notice_rows(source: str) -> list[tuple[str, dict, str]]:
     """Return ``(notice_id, payload, fetched_at)`` for every stored notice."""
     with connect() as con:
-        rows = con.execute(
-            "SELECT notice_id, payload, fetched_at FROM notices WHERE source = ?", (source,)
-        ).fetchall()
+        rows = con.execute("SELECT notice_id, payload, fetched_at FROM notices WHERE source = ?", (source,)).fetchall()
     return [(notice_id, json.loads(payload), fetched_at) for notice_id, payload, fetched_at in rows]
 
 
 def data_version(source: str) -> tuple[int, str | None]:
     """Changes whenever a source's stored notices change; used as a cache key."""
     with connect() as con:
-        count, newest = con.execute(
-            "SELECT COUNT(*), MAX(fetched_at) FROM notices WHERE source = ?", (source,)
-        ).fetchone()
+        count, newest = con.one("SELECT COUNT(*), MAX(fetched_at) FROM notices WHERE source = ?", (source,))
     return count, newest
 
 
@@ -172,83 +246,120 @@ def source_stats() -> dict[str, dict]:
         refreshes = con.execute("SELECT source, last_success, records FROM refreshes").fetchall()
     stats = {source: {"count": count, "last_success": None, "records": 0} for source, count in counts.items()}
     for source, last_success, records in refreshes:
-        entry = stats.setdefault(source, {"count": 0})
-        entry.update(last_success=last_success, records=records)
+        stats.setdefault(source, {"count": 0}).update(last_success=last_success, records=records)
     return stats
+
+
+# ------------------------------------------------------------------ users
+
+def upsert_user(user_id: str, email: str | None, name: str | None, email_verified: bool) -> dict:
+    """Record a sign-in. Returns the stored user."""
+    now = utc_now()
+    with connect() as con:
+        con.execute(
+            """INSERT INTO users (user_id, email, name, email_verified, created_at, last_seen)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT (user_id) DO UPDATE SET email = excluded.email, name = excluded.name,
+                   email_verified = excluded.email_verified, last_seen = excluded.last_seen""",
+            (user_id, email, name, int(bool(email_verified)), now, now),
+        )
+    return get_user(user_id)
+
+
+def get_user(user_id: str) -> dict | None:
+    with connect() as con:
+        rows = con.rows("SELECT * FROM users WHERE user_id = ?", (user_id,))
+    return rows[0] if rows else None
+
+
+def set_stripe_customer(user_id: str, customer_id: str) -> None:
+    with connect() as con:
+        con.execute("UPDATE users SET stripe_customer_id = ? WHERE user_id = ?", (customer_id, user_id))
+
+
+def set_plan(user_id: str, plan: str) -> None:
+    if plan not in ("free", "pro"):
+        raise ValueError(f"Unknown plan: {plan}")
+    with connect() as con:
+        con.execute("UPDATE users SET plan = ?, plan_checked_at = ? WHERE user_id = ?", (plan, utc_now(), user_id))
+
+
+def billing_users() -> list[dict]:
+    """Users with a Stripe customer, whose plan should be re-checked."""
+    with connect() as con:
+        return con.rows("SELECT * FROM users WHERE stripe_customer_id IS NOT NULL")
+
+
+def user_plans() -> dict[str, dict]:
+    with connect() as con:
+        return {row["user_id"]: row for row in con.rows("SELECT user_id, email, email_verified, plan FROM users")}
 
 
 # -------------------------------------------------------------- watchlist
 
-def save_to_watchlist(record: dict) -> None:
+def save_to_watchlist(user_id: str, record: dict) -> None:
     source = str(record.get("Source") or "").strip()
     notice_id = str(record.get("Notice ID") or "").strip()
     if not source or not notice_id or notice_id.lower() == "not listed":
         raise ValueError("This opportunity has no stable notice ID, so it cannot be tracked.")
     with connect() as con:
         con.execute(
-            """
-            INSERT INTO watchlist (source, notice_id, payload, saved_at) VALUES (?, ?, ?, ?)
-            ON CONFLICT (source, notice_id) DO UPDATE SET payload = excluded.payload
-            """,
-            (source, notice_id, json.dumps(record, ensure_ascii=False), utc_now()),
+            """INSERT INTO watchlist (user_id, source, notice_id, payload, saved_at) VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT (user_id, source, notice_id) DO UPDATE SET payload = excluded.payload""",
+            (user_id, source, notice_id, json.dumps(record, ensure_ascii=False), utc_now()),
         )
 
 
-def load_watchlist() -> list[dict]:
+def load_watchlist(user_id: str) -> list[dict]:
     with connect() as con:
-        rows = con.execute("SELECT payload FROM watchlist ORDER BY saved_at DESC").fetchall()
+        rows = con.execute("SELECT payload FROM watchlist WHERE user_id = ? ORDER BY saved_at DESC",
+                           (user_id,)).fetchall()
     return [json.loads(payload) for (payload,) in rows]
 
 
-def remove_from_watchlist(source: str, notice_id: str) -> bool:
+def load_all_watchlists() -> list[tuple[str, dict]]:
+    """Every user's tracked items, for the monitor."""
     with connect() as con:
-        cursor = con.execute("DELETE FROM watchlist WHERE source = ? AND notice_id = ?", (source, notice_id))
+        rows = con.execute("SELECT user_id, payload FROM watchlist ORDER BY user_id, saved_at").fetchall()
+    return [(user_id, json.loads(payload)) for user_id, payload in rows]
+
+
+def remove_from_watchlist(user_id: str, source: str, notice_id: str) -> bool:
+    with connect() as con:
+        cursor = con.execute("DELETE FROM watchlist WHERE user_id = ? AND source = ? AND notice_id = ?",
+                             (user_id, source, notice_id))
     return cursor.rowcount == 1
 
 
-def update_watchlist_metadata(source: str, notice_id: str, updates: dict) -> bool:
-    unsupported = set(updates) - METADATA_FIELDS
-    if unsupported:
-        raise ValueError(f"Unsupported metadata field(s): {', '.join(sorted(unsupported))}")
+def _update_payload(user_id: str, source: str, notice_id: str, change: Callable[[dict], None]) -> bool:
     with connect() as con:
-        row = con.execute(
-            "SELECT payload FROM watchlist WHERE source = ? AND notice_id = ?", (source, notice_id)
-        ).fetchone()
+        row = con.one("SELECT payload FROM watchlist WHERE user_id = ? AND source = ? AND notice_id = ?",
+                      (user_id, source, notice_id))
         if row is None:
             return False
         record = json.loads(row[0])
-        record.update(updates)
-        con.execute(
-            "UPDATE watchlist SET payload = ? WHERE source = ? AND notice_id = ?",
-            (json.dumps(record, ensure_ascii=False), source, notice_id),
-        )
+        change(record)
+        con.execute("UPDATE watchlist SET payload = ? WHERE user_id = ? AND source = ? AND notice_id = ?",
+                    (json.dumps(record, ensure_ascii=False), user_id, source, notice_id))
     return True
 
 
-PIPELINE_STATUSES = ("Reviewing", "Preparing bid", "Submitted", "Won", "Lost", "Not pursuing")
-MAX_NOTES_LENGTH = 2000
+def update_watchlist_metadata(user_id: str, source: str, notice_id: str, updates: dict) -> bool:
+    unsupported = set(updates) - METADATA_FIELDS
+    if unsupported:
+        raise ValueError(f"Unsupported metadata field(s): {', '.join(sorted(unsupported))}")
+    return _update_payload(user_id, source, notice_id, lambda record: record.update(updates))
 
 
-def update_watchlist_tracking(source: str, notice_id: str, status: str, notes: str) -> bool:
+def update_watchlist_tracking(user_id: str, source: str, notice_id: str, status: str, notes: str) -> bool:
     """Save the user's bid status and notes for a tracked opportunity."""
     if status not in PIPELINE_STATUSES:
         raise ValueError(f"Choose a valid status ({', '.join(PIPELINE_STATUSES)}).")
     notes = str(notes or "").strip()
     if len(notes) > MAX_NOTES_LENGTH:
         raise ValueError(f"Notes are limited to {MAX_NOTES_LENGTH:,} characters.")
-    with connect() as con:
-        row = con.execute(
-            "SELECT payload FROM watchlist WHERE source = ? AND notice_id = ?", (source, notice_id)
-        ).fetchone()
-        if row is None:
-            return False
-        record = json.loads(row[0])
-        record.update({"Pipeline status": status, "Notes": notes, "Tracking updated": utc_now()})
-        con.execute(
-            "UPDATE watchlist SET payload = ? WHERE source = ? AND notice_id = ?",
-            (json.dumps(record, ensure_ascii=False), source, notice_id),
-        )
-    return True
+    return _update_payload(user_id, source, notice_id, lambda record: record.update(
+        {"Pipeline status": status, "Notes": notes, "Tracking updated": utc_now()}))
 
 
 # -------------------------------------------------------- deadline events
@@ -259,14 +370,13 @@ class DeadlineChange:
     baseline_advanced: bool
 
 
-def record_deadline_change(source: str, notice_id: str, title: str | None,
+def record_deadline_change(user_id: str, source: str, notice_id: str, title: str | None,
                            previous_deadline: str, current_deadline: str) -> DeadlineChange:
     """Log a deadline change and advance the watchlist baseline atomically.
 
     The baseline only moves if it still equals ``previous_deadline``, so a
     concurrent or repeated run cannot skip over an intermediate change. Both
-    writes share one transaction: a crash cannot leave an event without its
-    baseline update or the reverse.
+    writes share one transaction.
     """
     new_due = parse_date(current_deadline)
     if new_due is None:
@@ -274,57 +384,47 @@ def record_deadline_change(source: str, notice_id: str, title: str | None,
 
     with connect() as con:
         cursor = con.execute(
-            """
-            INSERT OR IGNORE INTO deadline_events
-                (source, notice_id, title, previous_deadline, current_deadline, detected_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (source, notice_id, title, previous_deadline, current_deadline, utc_now()),
+            """INSERT INTO deadline_events
+                   (user_id, source, notice_id, title, previous_deadline, current_deadline, detected_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+            (user_id, source, notice_id, title, previous_deadline, current_deadline, utc_now()),
         )
         event_created = cursor.rowcount == 1
 
-        row = con.execute(
-            "SELECT payload FROM watchlist WHERE source = ? AND notice_id = ?", (source, notice_id)
-        ).fetchone()
+        row = con.one("SELECT payload FROM watchlist WHERE user_id = ? AND source = ? AND notice_id = ?",
+                      (user_id, source, notice_id))
         baseline_advanced = False
         if row is not None:
             record = json.loads(row[0])
             if record.get("Source deadline") == previous_deadline:
-                record["Source deadline"] = current_deadline
-                record["Source deadline checked"] = utc_now()
-                record["Due date"] = new_due.isoformat()
+                record.update({"Source deadline": current_deadline, "Source deadline checked": utc_now(),
+                               "Due date": new_due.isoformat()})
                 cursor = con.execute(
-                    "UPDATE watchlist SET payload = ? WHERE source = ? AND notice_id = ? AND payload = ?",
-                    (json.dumps(record, ensure_ascii=False), source, notice_id, row[0]),
+                    """UPDATE watchlist SET payload = ?
+                       WHERE user_id = ? AND source = ? AND notice_id = ? AND payload = ?""",
+                    (json.dumps(record, ensure_ascii=False), user_id, source, notice_id, row[0]),
                 )
                 baseline_advanced = cursor.rowcount == 1
-
     return DeadlineChange(event_created, baseline_advanced)
 
 
 def pending_events() -> list[dict]:
     with connect() as con:
-        con.row_factory = sqlite3.Row
-        rows = con.execute(
-            """
-            SELECT id, source, notice_id, title, previous_deadline, current_deadline, detected_at
-            FROM deadline_events WHERE notified = 0 ORDER BY detected_at, id
-            """
-        ).fetchall()
-    return [dict(row) for row in rows]
+        return con.rows(
+            """SELECT e.id, e.user_id, e.source, e.notice_id, e.title, e.previous_deadline, e.current_deadline,
+                      e.detected_at, u.email, u.email_verified, u.plan
+               FROM deadline_events e LEFT JOIN users u ON u.user_id = e.user_id
+               WHERE e.notified = 0 ORDER BY e.detected_at, e.id"""
+        )
 
 
-def recent_events(limit: int = 50) -> list[dict]:
+def recent_events(user_id: str, limit: int = 50) -> list[dict]:
     with connect() as con:
-        con.row_factory = sqlite3.Row
-        rows = con.execute(
-            """
-            SELECT id, source, notice_id, title, previous_deadline, current_deadline, detected_at, notified
-            FROM deadline_events ORDER BY detected_at DESC, id DESC LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-    return [dict(row) for row in rows]
+        return con.rows(
+            """SELECT id, source, notice_id, title, previous_deadline, current_deadline, detected_at, notified
+               FROM deadline_events WHERE user_id = ? ORDER BY detected_at DESC, id DESC LIMIT ?""",
+            (user_id, limit),
+        )
 
 
 def mark_event_notified(event_id: int) -> bool:
@@ -333,12 +433,81 @@ def mark_event_notified(event_id: int) -> bool:
     return cursor.rowcount == 1
 
 
-def event_counts() -> dict[str, int]:
+def event_counts(user_id: str) -> dict[str, int]:
     with connect() as con:
-        total, pending = con.execute(
-            "SELECT COUNT(*), COALESCE(SUM(notified = 0), 0) FROM deadline_events"
-        ).fetchone()
-    return {"total": total, "pending": pending}
+        total, pending = con.one(
+            """SELECT COUNT(*), COALESCE(SUM(CASE WHEN notified = 0 THEN 1 ELSE 0 END), 0)
+               FROM deadline_events WHERE user_id = ?""", (user_id,))
+    return {"total": int(total), "pending": int(pending)}
+
+
+# --------------------------------------------------------- saved searches
+
+def create_saved_search(user_id: str, name: str, criteria: dict, email_alerts: bool = True) -> int:
+    name = " ".join(str(name or "").split())[:80]
+    if not name:
+        raise ValueError("Give the saved search a name.")
+    with connect() as con:
+        (count,) = con.one("SELECT COUNT(*) FROM saved_searches WHERE user_id = ?", (user_id,))
+        if count >= MAX_SAVED_SEARCHES:
+            raise ValueError(f"You can keep up to {MAX_SAVED_SEARCHES} saved searches. Delete one first.")
+        (search_id,) = con.one(
+            """INSERT INTO saved_searches (user_id, name, criteria, email_alerts, created_at)
+               VALUES (?, ?, ?, ?, ?) RETURNING id""",
+            (user_id, name, json.dumps(criteria, sort_keys=True), int(email_alerts), utc_now()),
+        )
+    return int(search_id)
+
+
+def list_saved_searches(user_id: str) -> list[dict]:
+    with connect() as con:
+        rows = con.rows("SELECT * FROM saved_searches WHERE user_id = ? ORDER BY created_at", (user_id,))
+    for row in rows:
+        row["criteria"] = json.loads(row["criteria"])
+    return rows
+
+
+def delete_saved_search(user_id: str, search_id: int) -> bool:
+    with connect() as con:
+        cursor = con.execute("DELETE FROM saved_searches WHERE id = ? AND user_id = ?", (search_id, user_id))
+        if cursor.rowcount:
+            con.execute("DELETE FROM digest_sent WHERE search_id = ?", (search_id,))
+    return cursor.rowcount == 1
+
+
+def set_saved_search_alerts(user_id: str, search_id: int, enabled: bool) -> bool:
+    with connect() as con:
+        cursor = con.execute("UPDATE saved_searches SET email_alerts = ? WHERE id = ? AND user_id = ?",
+                             (int(enabled), search_id, user_id))
+    return cursor.rowcount == 1
+
+
+def alerting_searches() -> list[dict]:
+    """Saved searches with email alerts on, with their owner's email and plan."""
+    with connect() as con:
+        rows = con.rows(
+            """SELECT s.*, u.email, u.email_verified, u.plan FROM saved_searches s
+               JOIN users u ON u.user_id = s.user_id WHERE s.email_alerts = 1 ORDER BY s.user_id, s.id"""
+        )
+    for row in rows:
+        row["criteria"] = json.loads(row["criteria"])
+    return rows
+
+
+def digest_seen(search_id: int) -> set[tuple[str, str]]:
+    with connect() as con:
+        rows = con.execute("SELECT source, notice_id FROM digest_sent WHERE search_id = ?", (search_id,)).fetchall()
+    return {(source, notice_id) for source, notice_id in rows}
+
+
+def record_digest(search_id: int, keys: Iterable[tuple[str, str]]) -> None:
+    now = utc_now()
+    with connect() as con:
+        for source, notice_id in keys:
+            con.execute(
+                """INSERT INTO digest_sent (search_id, source, notice_id, sent_at) VALUES (?, ?, ?, ?)
+                   ON CONFLICT DO NOTHING""", (search_id, source, notice_id, now))
+        con.execute("UPDATE saved_searches SET last_digest_at = ? WHERE id = ?", (now, search_id))
 
 
 # ----------------------------------------------------------- monitor runs
@@ -354,12 +523,8 @@ def record_monitor_stage(run_id: str, stage: str, succeeded: bool, summary: str)
 def last_monitor_run() -> list[dict]:
     """Stages of the most recent monitor run, in execution order."""
     with connect() as con:
-        con.row_factory = sqlite3.Row
-        latest = con.execute("SELECT run_id FROM monitor_runs ORDER BY id DESC LIMIT 1").fetchone()
+        latest = con.one("SELECT run_id FROM monitor_runs ORDER BY id DESC LIMIT 1")
         if latest is None:
             return []
-        rows = con.execute(
-            "SELECT stage, succeeded, summary, finished_at FROM monitor_runs WHERE run_id = ? ORDER BY id",
-            (latest["run_id"],),
-        ).fetchall()
-    return [dict(row) for row in rows]
+        return con.rows("SELECT stage, succeeded, summary, finished_at FROM monitor_runs WHERE run_id = ? ORDER BY id",
+                        (latest[0],))

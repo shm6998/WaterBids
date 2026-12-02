@@ -1,0 +1,43 @@
+name: daily
+
+# Collects notices, checks every customer's deadlines, and sends Pro emails
+# for the hosted site. Runs at 11:00 UTC (6 or 7 AM Eastern).
+on:
+  schedule:
+    - cron: "0 11 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: daily
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      SAM_API_KEY: ${{ secrets.SAM_API_KEY }}
+      STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+      STRIPE_PRICE_ID: ${{ secrets.STRIPE_PRICE_ID }}
+      SMTP_HOST: ${{ secrets.SMTP_HOST }}
+      SMTP_PORT: ${{ secrets.SMTP_PORT }}
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+      EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+    steps:
+      - name: Skip until the database is configured
+        if: env.DATABASE_URL == ''
+        run: echo "DATABASE_URL secret is not set; nothing to do."
+      - uses: actions/checkout@v4
+        if: env.DATABASE_URL != ''
+      - uses: actions/setup-python@v5
+        if: env.DATABASE_URL != ''
+        with:
+          python-version: "3.13"
+          cache: pip
+      - if: env.DATABASE_URL != ''
+        run: pip install -r requirements.txt
+      - name: Run daily job
+        if: env.DATABASE_URL != ''
+        run: python -m scripts.daily
