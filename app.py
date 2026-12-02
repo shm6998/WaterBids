@@ -7,6 +7,7 @@ import streamlit as st
 from ui import account, awards, dmr_page, facilities, navigation, opportunities, overview, spcc_page, watchlist
 from ui.common import md
 from ui.session import accounts_enabled, current_user, sign_in_button
+from waterbid import db
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -34,7 +35,8 @@ page = st.navigation({
     "Settings": [pages["account"]],
 })
 
-if accounts_enabled():
+
+def _sidebar_account() -> None:
     with st.sidebar:
         user = current_user()
         if user is None:
@@ -43,4 +45,13 @@ if accounts_enabled():
             st.caption(md(f"Signed in as {user.email or user.display_name}"))
             st.badge("Pro" if user.is_pro else "Free plan", color="green" if user.is_pro else "gray")
 
-page.run()
+
+try:
+    if accounts_enabled():
+        _sidebar_account()
+    page.run()
+except Exception as error:
+    if not db.is_unavailable(error):
+        raise
+    logging.getLogger("waterbid").exception("Database unavailable")
+    st.error("WaterBid can't reach its database right now. Please try again in a minute.")

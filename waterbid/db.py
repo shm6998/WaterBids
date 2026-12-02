@@ -143,6 +143,18 @@ def _postgres_pool(url: str):
         return _pools[url]
 
 
+def is_unavailable(error: BaseException) -> bool:
+    """True if the error means the database could not be reached or used right now."""
+    if isinstance(error, sqlite3.OperationalError):
+        return True
+    try:
+        import psycopg
+        from psycopg_pool import PoolTimeout
+    except ImportError:
+        return False
+    return isinstance(error, (psycopg.OperationalError, PoolTimeout))
+
+
 def close() -> None:
     """Close Postgres connection pools, so command-line jobs exit promptly."""
     with _pool_lock:

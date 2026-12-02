@@ -209,3 +209,15 @@ def test_sam_explains_rejected_keys(monkeypatch):
     assert "did not accept the API key" in sam.fetch_recent("bad", 100, 2).interruption
     with pytest.raises(SourceError, match="did not accept the API key"):
         sam.fetch_notice("bad", "abc")
+
+
+def test_database_outages_are_recognized():
+    import sqlite3
+
+    import psycopg
+    from psycopg_pool import PoolTimeout
+
+    assert db.is_unavailable(PoolTimeout("timed out"))
+    assert db.is_unavailable(psycopg.OperationalError("password authentication failed"))
+    assert db.is_unavailable(sqlite3.OperationalError("database is locked"))
+    assert not db.is_unavailable(ValueError("bad input"))
