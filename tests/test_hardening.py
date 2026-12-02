@@ -187,3 +187,25 @@ def test_hosted_mode_detection(monkeypatch, flag, url, expected):
     monkeypatch.setattr(common.config, "get_secret", lambda name: flag)
     monkeypatch.setattr(common.st, "context", SimpleNamespace(url=url))
     assert common.is_hosted() is expected
+
+
+def test_secrets_tolerate_wrapping_quotes(monkeypatch):
+    from waterbid import config
+
+    monkeypatch.setenv("WATERBID_TEST_SECRET", '  "abc123"  ')
+    assert config.get_secret("WATERBID_TEST_SECRET") == "abc123"
+    monkeypatch.setenv("WATERBID_TEST_SECRET", "'x'")
+    assert config.get_secret("WATERBID_TEST_SECRET") == "x"
+
+
+def test_sam_explains_rejected_keys(monkeypatch):
+    from waterbid.http import SourceError
+    from waterbid.sources import sam
+
+    def rejected(*args, **kwargs):
+        raise SourceError(SAM, "the requested record was not found (HTTP 404).", 404)
+
+    monkeypatch.setattr(sam, "get_json", rejected)
+    assert "did not accept the API key" in sam.fetch_recent("bad", 100, 2).interruption
+    with pytest.raises(SourceError, match="did not accept the API key"):
+        sam.fetch_notice("bad", "abc")

@@ -55,7 +55,7 @@ def fetch_recent(api_key: str, count: int = 500, days: int = 30, today: date | N
             if not isinstance(batch, list):
                 raise SourceError(SAM, "unexpected response format.")
         except SourceError as error:
-            result.interruption = f"Stopped at page {page + 1}: {error}"
+            result.interruption = f"Stopped at page {page + 1}: {_explain(error)}"
             result.pages.append({"Page": page + 1, "Returned": 0, "Status": "Stopped"})
             break
 
@@ -84,10 +84,13 @@ def fetch_notice(api_key: str, notice_id: str, posted: str | None = None,
     if start > end:
         start = end - timedelta(days=7)
 
-    payload = get_json(SAM, API_URL, {
-        "api_key": api_key, "noticeid": notice_id, "limit": 10,
-        "postedFrom": _fmt(start), "postedTo": _fmt(end),
-    })
+    try:
+        payload = get_json(SAM, API_URL, {
+            "api_key": api_key, "noticeid": notice_id, "limit": 10,
+            "postedFrom": _fmt(start), "postedTo": _fmt(end),
+        })
+    except SourceError as error:
+        raise _explain(error) from None
     batch = payload.get("opportunitiesData") if isinstance(payload, dict) else None
     if not isinstance(batch, list):
         raise SourceError(SAM, "unexpected response format.")
@@ -131,6 +134,14 @@ def normalize(raw: dict, report: ValidationReport) -> Opportunity | None:
 
 def deadline_of(raw: dict) -> str:
     return str(raw.get("responseDeadLine") or "").strip()
+
+
+def _explain(error: SourceError) -> SourceError:
+    """SAM.gov answers an unrecognized API key with 404 rather than 401; say so."""
+    if error.status in (401, 403, 404):
+        return SourceError(SAM, "SAM.gov did not accept the API key. Check that SAM_API_KEY is the exact key "
+                                "from your SAM.gov account, without quotes.", error.status)
+    return error
 
 
 def _fmt(value: date) -> str:

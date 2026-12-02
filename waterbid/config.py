@@ -37,7 +37,7 @@ def get_secret(name: str) -> str | None:
     Environment variables win so that scheduled jobs and CI can inject keys
     without a secrets file.
     """
-    value = os.environ.get(name, "").strip()
+    value = _unquote(os.environ.get(name, ""))
     if value:
         return value
 
@@ -62,3 +62,11 @@ def get_secret(name: str) -> str | None:
             return value
 
     return None
+
+
+def _unquote(value: str) -> str:
+    """Trim whitespace and one pair of wrapping quotes, a common copy-paste slip in CI secrets."""
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1].strip()
+    return value

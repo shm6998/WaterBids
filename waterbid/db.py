@@ -11,6 +11,7 @@ it automatically.
 
 from __future__ import annotations
 
+import atexit
 import json
 import sqlite3
 import threading
@@ -140,6 +141,17 @@ def _postgres_pool(url: str):
             _pools[url] = ConnectionPool(url, min_size=1, max_size=5, open=True, timeout=30,
                                          check=ConnectionPool.check_connection)
         return _pools[url]
+
+
+def close() -> None:
+    """Close Postgres connection pools, so command-line jobs exit promptly."""
+    with _pool_lock:
+        for pool in _pools.values():
+            pool.close()
+        _pools.clear()
+
+
+atexit.register(close)
 
 
 def _create_schema(con: Connection) -> None:
